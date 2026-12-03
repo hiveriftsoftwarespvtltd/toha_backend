@@ -1,6 +1,6 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
 import { Document, Schema as MongooseSchema } from 'mongoose';
-import { OrderStatus, PaymentStatus } from '../../common/enums';
+import { OrderStatus, PaymentStatus, DeliveryStatus } from '../../common/enums';
 
 export type OrderDocument = Order & Document;
 
@@ -74,6 +74,29 @@ export class OrderAddress {
 }
 
 const OrderAddressSchema = SchemaFactory.createForClass(OrderAddress);
+
+@Schema({ _id: false })
+export class OrderTrackingEvent {
+  @Prop({ required: true })
+  status: string;
+
+  @Prop({ default: '' })
+  statusCode: string;
+
+  @Prop({ default: '' })
+  statusType: string;
+
+  @Prop({ default: '' })
+  location: string;
+
+  @Prop({ default: '' })
+  instructions: string;
+
+  @Prop({ required: true })
+  timestamp: string;
+}
+
+const OrderTrackingEventSchema = SchemaFactory.createForClass(OrderTrackingEvent);
 
 @Schema({ timestamps: true })
 export class Order {
@@ -154,6 +177,66 @@ export class Order {
 
   @Prop({ type: Object, default: null })
   selection: any;
+
+  // --- DELHIVERY B2C FORWARD DELIVERY FIELDS ---
+  @Prop({ default: '', index: true })
+  deliveryProvider: string;
+
+  @Prop({ type: String, enum: DeliveryStatus, default: DeliveryStatus.NOT_SHIPPED, index: true })
+  deliveryStatus: DeliveryStatus;
+
+  @Prop({ default: '', index: true })
+  awbNumber: string;
+
+  @Prop({ default: '', index: true })
+  shipmentId: string;
+
+  @Prop({ default: '' })
+  pickupLocation: string;
+
+  @Prop({ default: 0, type: Number })
+  shippingCharges: number;
+
+  @Prop({ default: 0, type: Number })
+  estimatedShippingCharges: number;
+
+  @Prop({ default: 0, type: Number })
+  packageWeight: number;
+
+  @Prop({ default: 0, type: Number })
+  packageLength: number;
+
+  @Prop({ default: 0, type: Number })
+  packageBreadth: number;
+
+  @Prop({ default: 0, type: Number })
+  packageHeight: number;
+
+  @Prop({ type: Object, default: null })
+  shippingLabel: any;
+
+  @Prop({ default: '' })
+  pickupRequestStatus: string;
+
+  @Prop({ default: '' })
+  pickupRequestId: string;
+
+  @Prop({ default: '' })
+  pickupScheduledDate: string;
+
+  @Prop({ type: [OrderTrackingEventSchema], default: [] })
+  trackingEvents: OrderTrackingEvent[];
+
+  @Prop({ type: Date, default: null })
+  shipmentCreatedAt: Date;
+
+  @Prop({ type: Date, default: null })
+  deliveredAt: Date;
+
+  @Prop({ type: Date, default: null })
+  lastTrackingUpdate: Date;
 }
 
 export const OrderSchema = SchemaFactory.createForClass(Order);
+
+OrderSchema.index({ deliveryProvider: 1, deliveryStatus: 1 });

@@ -24,6 +24,7 @@ import { UploadsModule } from './uploads/uploads.module';
 import { GenderCardsModule } from './gender-cards/gender-cards.module';
 import { IndiSellModule } from './indisell/indisell.module';
 import { MagicCheckoutModule } from './magic-checkout/magic-checkout.module';
+import { DeliveryModule } from './delivery/delivery.module';
 
 @Module({
   imports: [
@@ -64,6 +65,7 @@ import { MagicCheckoutModule } from './magic-checkout/magic-checkout.module';
     GenderCardsModule,
     IndiSellModule,
     MagicCheckoutModule,
+    DeliveryModule,
   ],
 })
 export class AppModule { }
