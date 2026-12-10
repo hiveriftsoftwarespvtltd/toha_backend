@@ -54,9 +54,9 @@ export class MagicCheckoutService {
       }
     }
 
-    // Default rule: If cart >= ₹1,499 (149,900 paise), shipping is FREE (0 paise), else ₹99 (9,900 paise)
-    const isFreeShipping = cartTotalInPaise >= 149900;
-    const shippingChargeInPaise = isFreeShipping ? 0 : 9900;
+    // Delivery charges are already automatically included in product pricing,
+    // so Magic Checkout must not add a separate shipping charge.
+    const shippingChargeInPaise = 0;
 
     const evaluatedAddresses = addresses.map((addr: any, index: number) => {
       const rawPin = String(addr.zipcode || '').trim();
@@ -75,7 +75,7 @@ export class MagicCheckoutService {
           ? [
               {
                 id: 'standard_delivery',
-                name: isFreeShipping ? 'Free Express Delivery' : 'Standard Delivery',
+                name: 'Express Delivery (Included)',
                 description: 'Delivery in 2-4 business days across India',
                 serviceable: true,
                 shipping_fee: shippingChargeInPaise,
