@@ -6,8 +6,10 @@ import { Cart, CartDocument } from '../cart/schemas/cart.schema';
 import { Product, ProductDocument } from '../products/schemas/product.schema';
 import { User, UserDocument } from '../users/schemas/user.schema';
 import { InventoryAdjustment, InventoryAdjustmentDocument } from '../inventory/schemas/inventory-adjustment.schema';
+import { StoreSettings, StoreSettingsDocument } from '../settings/schemas/settings.schema';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { OrderStatus, PaymentStatus, StockAdjustmentType } from '../common/enums';
+import { calculateDeliveryInclusivePricing } from '../common/utils/pricing.util';
 
 @Injectable()
 export class OrdersService {
@@ -17,6 +19,7 @@ export class OrdersService {
     @InjectModel(Product.name) private productModel: Model<ProductDocument>,
     @InjectModel(User.name) private userModel: Model<UserDocument>,
     @InjectModel(InventoryAdjustment.name) private inventoryModel: Model<InventoryAdjustmentDocument>,
+    @InjectModel(StoreSettings.name) private settingsModel: Model<StoreSettingsDocument>,
   ) {}
 
   async createOrder(userId: string, createOrderDto: CreateOrderDto) {
@@ -57,7 +60,9 @@ export class OrdersService {
       }
 
       const itemQty = Number(item.qty) || 1;
-      let itemPrice = product ? product.price : (Number(item.price) || Number(item.product?.price) || 0);
+      let itemPrice = product
+        ? product.price
+        : (Number(item.baseUnitPrice) || Number(item.product?.price) || Number(item.price) || 0);
 
       // Check for size-specific variant price
       let matchedVariant: any = null;
@@ -113,11 +118,24 @@ export class OrdersService {
       }
     }
 
-    const discount = createOrderDto.discount || 0;
-    const freeShippingThreshold = 1499;
-    const shipping = createOrderDto.shipping ?? (subtotal >= freeShippingThreshold ? 0 : 99);
-    const tax = createOrderDto.tax || Math.round((subtotal - discount) * 0.05);
-    const totalAmount = createOrderDto.totalAmount || Math.max(0, subtotal - discount + shipping);
+    const settings = await this.settingsModel.findOne().lean().exec();
+    const pricing = calculateDeliveryInclusivePricing(
+      orderItems.map((oi) => ({ baseUnitPrice: oi.price, qty: oi.qty })),
+      {
+        freeShippingThreshold: settings?.freeShippingThreshold,
+        standardShippingFee: settings?.standardShippingFee,
+      },
+    );
+
+    orderItems.forEach((oi, idx) => {
+      oi.price = pricing.items[idx].effectiveUnitPrice;
+    });
+
+    subtotal = pricing.subtotal;
+    const discount = Math.min(subtotal, Math.max(0, Number(createOrderDto.discount) || 0));
+    const shipping = 0; // Delivery charge is automatically included in product pricing
+    const tax = createOrderDto.tax ?? Math.round((subtotal - discount) * 0.05);
+    const totalAmount = Math.max(0, subtotal - discount);
 
     const orderId = `TK${Math.floor(10000 + Math.random() * 90000)}`;
     const isRazorpay = (createOrderDto.paymentMethod || '').toUpperCase().includes('RAZORPAY') || (createOrderDto.paymentMethod || '').toUpperCase().includes('CARD') || (createOrderDto.paymentMethod || '').toUpperCase().includes('UPI');

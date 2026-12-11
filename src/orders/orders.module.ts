@@ -7,6 +7,7 @@ import { Cart, CartSchema } from '../cart/schemas/cart.schema';
 import { Product, ProductSchema } from '../products/schemas/product.schema';
 import { User, UserSchema } from '../users/schemas/user.schema';
 import { InventoryAdjustment, InventoryAdjustmentSchema } from '../inventory/schemas/inventory-adjustment.schema';
+import { StoreSettings, StoreSettingsSchema } from '../settings/schemas/settings.schema';
 
 @Module({
   imports: [
@@ -16,6 +17,7 @@ import { InventoryAdjustment, InventoryAdjustmentSchema } from '../inventory/sch
       { name: Product.name, schema: ProductSchema },
       { name: User.name, schema: UserSchema },
       { name: InventoryAdjustment.name, schema: InventoryAdjustmentSchema },
+      { name: StoreSettings.name, schema: StoreSettingsSchema },
     ]),
   ],
   controllers: [OrdersController],

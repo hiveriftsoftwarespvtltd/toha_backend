@@ -4,7 +4,9 @@ import { Model } from 'mongoose';
 import { Cart, CartDocument } from './schemas/cart.schema';
 import { Product, ProductDocument } from '../products/schemas/product.schema';
 import { Coupon, CouponDocument } from '../coupons/schemas/coupon.schema';
+import { StoreSettings, StoreSettingsDocument } from '../settings/schemas/settings.schema';
 import { CouponType } from '../common/enums';
+import { calculateDeliveryInclusivePricing } from '../common/utils/pricing.util';
 
 @Injectable()
 export class CartService {
@@ -12,6 +14,7 @@ export class CartService {
     @InjectModel(Cart.name) private cartModel: Model<CartDocument>,
     @InjectModel(Product.name) private productModel: Model<ProductDocument>,
     @InjectModel(Coupon.name) private couponModel: Model<CouponDocument>,
+    @InjectModel(StoreSettings.name) private settingsModel: Model<StoreSettingsDocument>,
   ) {}
 
   async getCart(userId: string) {
@@ -162,8 +165,9 @@ export class CartService {
     );
 
     const validItems = populatedItems.filter((i) => i.product !== null);
+    const settings = await this.settingsModel.findOne().lean().exec();
 
-    const subtotal = validItems.reduce((sum, item) => {
+    const baseLineInputs = validItems.map((item) => {
       let unitPrice = item.product.price;
       if (Array.isArray(item.product.sizeVariants) && item.product.sizeVariants.length > 0) {
         const matched = item.product.sizeVariants.find((v: any) => v.size === item.size);
@@ -171,9 +175,23 @@ export class CartService {
           unitPrice = matched.price;
         }
       }
-      return sum + unitPrice * item.qty;
-    }, 0);
+      return { baseUnitPrice: unitPrice, qty: item.qty };
+    });
 
+    const pricing = calculateDeliveryInclusivePricing(baseLineInputs, {
+      freeShippingThreshold: settings?.freeShippingThreshold,
+      standardShippingFee: settings?.standardShippingFee,
+    });
+
+    const pricedItems = validItems.map((item, idx) => ({
+      ...item,
+      baseUnitPrice: pricing.items[idx].baseUnitPrice,
+      deliveryShare: pricing.items[idx].deliveryShare,
+      effectiveUnitPrice: pricing.items[idx].effectiveUnitPrice,
+      effectiveLineTotal: pricing.items[idx].effectiveLineTotal,
+    }));
+
+    const subtotal = pricing.subtotal;
     const dType = cart.discountType || 'PERCENTAGE';
     const dVal = cart.discountValue || cart.discountPercent || 0;
 
@@ -184,23 +202,25 @@ export class CartService {
       discountAmount = Math.round((subtotal * dVal) / 100);
     }
 
-    const freeShippingThreshold = 1499;
-    const shippingFee = subtotal >= freeShippingThreshold || subtotal === 0 ? 0 : 99;
-    const total = Math.max(0, subtotal - discountAmount + shippingFee);
+    const shippingFee = 0;
+    const total = Math.max(0, subtotal - discountAmount);
     const totalItems = validItems.reduce((sum, item) => sum + item.qty, 0);
 
     return {
-      items: validItems,
+      items: pricedItems,
       couponCode: cart.couponCode || '',
       discountType: dType,
       discountValue: dVal,
       discountPercent: dType === 'PERCENTAGE' ? dVal : 0,
+      baseSubtotal: pricing.baseSubtotal,
+      includedDeliveryCharge: pricing.includedDeliveryCharge,
       subtotal,
       discountAmount,
       shippingFee,
       total,
       totalItems,
-      freeShippingThreshold,
+      freeShippingThreshold: pricing.freeShippingThreshold,
+      standardShippingFee: pricing.standardShippingFee,
     };
   }
 }
