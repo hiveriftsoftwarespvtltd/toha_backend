@@ -103,8 +103,8 @@ export class Order {
   @Prop({ required: true, unique: true, index: true })
   id: string; // e.g. TK10482 or TH-10495
 
-  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true, index: true })
-  user: MongooseSchema.Types.ObjectId;
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: false, default: null, index: true })
+  user: MongooseSchema.Types.ObjectId | null;
 
   @Prop({ required: true })
   customerName: string;

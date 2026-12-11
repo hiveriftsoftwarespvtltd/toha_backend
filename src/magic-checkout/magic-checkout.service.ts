@@ -1,37 +1,23 @@
 import { Injectable, BadRequestException, Logger } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
-import * as crypto from 'crypto';
-const Razorpay = require('razorpay');
 import { Order, OrderDocument } from '../orders/schemas/order.schema';
 import { Coupon, CouponDocument } from '../coupons/schemas/coupon.schema';
-import { Payment, PaymentDocument } from '../payments/schemas/payment.schema';
 import { OrdersService } from '../orders/orders.service';
+import { PaymentsService } from '../payments/payments.service';
 import { PaymentStatus, CouponType } from '../common/enums';
+import { isMockRazorpayConfig, verifyRazorpaySignature } from '../payments/razorpay.helper';
 
 @Injectable()
 export class MagicCheckoutService {
   private readonly logger = new Logger(MagicCheckoutService.name);
-  private razorpayInstance: any;
 
   constructor(
-    private configService: ConfigService,
     private ordersService: OrdersService,
+    private paymentsService: PaymentsService,
     @InjectModel(Order.name) private orderModel: Model<OrderDocument>,
     @InjectModel(Coupon.name) private couponModel: Model<CouponDocument>,
-    @InjectModel(Payment.name) private paymentModel: Model<PaymentDocument>,
-  ) {
-    const keyId = this.configService.get<string>('RAZORPAY_KEY_ID') || 'rzp_test_tohay_kids';
-    const keySecret = this.configService.get<string>('RAZORPAY_KEY_SECRET') || 'tohay_kids_secret';
-    try {
-      this.razorpayInstance = new Razorpay({ key_id: keyId, key_secret: keySecret });
-      this.logger.log(`Razorpay Magic Checkout initialized with Key ID: ${keyId}`);
-    } catch (e) {
-      this.logger.error('Failed to initialize Razorpay SDK:', e);
-      this.razorpayInstance = null;
-    }
-  }
+  ) {}
 
   /**
    * 1. Shipping Serviceability API
@@ -43,13 +29,13 @@ export class MagicCheckoutService {
     const addresses = Array.isArray(body?.addresses) ? body.addresses : [];
     const orderId = body?.order_id || '';
 
-    // Check if order details can be fetched from Razorpay to get accurate cart total
     let cartTotalInPaise = 0;
-    if (orderId && this.razorpayInstance) {
+    const rzpClient = this.paymentsService.getRazorpayClient();
+    if (orderId && rzpClient && !isMockRazorpayConfig(this.paymentsService.getKeyId())) {
       try {
-        const rzpOrder = await this.razorpayInstance.orders.fetch(orderId);
+        const rzpOrder = await rzpClient.orders.fetch(orderId);
         cartTotalInPaise = Number(rzpOrder?.amount) || 0;
-      } catch (err) {
+      } catch (err: any) {
         this.logger.warn(`Could not fetch order ${orderId} from Razorpay: ${err?.message}`);
       }
     }
@@ -101,6 +87,7 @@ export class MagicCheckoutService {
   async getPromotions(body: any) {
     this.logger.log(`Magic Checkout Get Promotions requested: ${JSON.stringify(body)}`);
     try {
+      const now = new Date();
       const coupons = await this.couponModel
         .find({
           status: { $ne: 'Inactive' },
@@ -108,7 +95,11 @@ export class MagicCheckoutService {
         })
         .exec();
 
-      const promotions = coupons.map((c) => {
+      const validCoupons = coupons.filter(
+        (c) => !c.expiryDate || new Date(c.expiryDate) >= now,
+      );
+
+      const promotions = validCoupons.map((c) => {
         const isPercent =
           c.type === CouponType.PERCENTAGE ||
           String(c.type).toUpperCase().includes('PERCENT');
@@ -151,7 +142,7 @@ export class MagicCheckoutService {
       })
       .exec();
 
-    if (!coupon) {
+    if (!coupon || (coupon.expiryDate && new Date(coupon.expiryDate) < new Date())) {
       return {
         success: false,
         error: {
@@ -179,11 +170,16 @@ export class MagicCheckoutService {
     let discountInPaise = 0;
     if (isPercent) {
       discountInPaise = Math.round((cartTotalInPaise * Number(coupon.value)) / 100);
+      if (coupon.maximumDiscount && Number(coupon.maximumDiscount) > 0) {
+        discountInPaise = Math.min(
+          discountInPaise,
+          Math.round(Number(coupon.maximumDiscount) * 100),
+        );
+      }
     } else {
       discountInPaise = Math.round(Number(coupon.value) * 100);
     }
 
-    // Ensure discount does not exceed cart total
     discountInPaise = Math.min(discountInPaise, cartTotalInPaise);
     const finalCartTotalInPaise = Math.max(0, cartTotalInPaise - discountInPaise);
 
@@ -198,53 +194,26 @@ export class MagicCheckoutService {
 
   /**
    * 4. Create Razorpay Order for Magic Checkout
-   * Creates an order with Razorpay Orders API for the Magic Checkout drawer.
    */
   async createMagicOrder(payload: {
     amount: number; // in Rupees
     receipt?: string;
     notes?: Record<string, string>;
+    line_items?: any[];
   }) {
-    const keyId = this.configService.get<string>('RAZORPAY_KEY_ID') || 'rzp_test_tohay_kids';
-    const amountInPaise = Math.round(payload.amount * 100);
     const receipt = payload.receipt || `magic_${Date.now()}`;
-
-    if (this.razorpayInstance && !keyId.includes('test_tohay')) {
-      try {
-        const order = await this.razorpayInstance.orders.create({
-          amount: amountInPaise,
-          currency: 'INR',
-          receipt,
-          notes: payload.notes || {},
-        });
-
-        return {
-          id: order.id,
-          amount: order.amount,
-          currency: order.currency,
-          key: keyId,
-          receipt: order.receipt,
-        };
-      } catch (err) {
-        this.logger.error('Failed to create Razorpay Magic order:', err);
-        throw new BadRequestException(err?.message || 'Failed to initialize Magic Checkout order with Razorpay.');
-      }
-    }
-
-    // Simulated fallback if test keys
-    return {
-      id: `rzp_magic_${Date.now()}`,
-      amount: amountInPaise,
-      currency: 'INR',
-      key: keyId,
+    return await this.paymentsService.createRazorpayOrder(
+      payload.amount,
       receipt,
-      isMock: true,
-    };
+      payload.notes,
+      payload.line_items,
+    );
   }
 
   /**
    * 5. Verify Payment & Create MongoDB Order
-   * Verifies HMAC-SHA256 signature and records order & payment in DB.
+   * Verifies HMAC-SHA256 signature, enriches address from Razorpay Magic Checkout customer_details,
+   * and idempotently records Order & Payment in DB.
    */
   async verifyMagicPayment(data: {
     razorpay_order_id: string;
@@ -253,52 +222,138 @@ export class MagicCheckoutService {
     orderPayload: any;
     userId?: string;
   }) {
-    const secret = this.configService.get<string>('RAZORPAY_KEY_SECRET') || 'tohay_kids_secret';
-    const generatedSignature = crypto
-      .createHmac('sha256', secret)
-      .update(`${data.razorpay_order_id}|${data.razorpay_payment_id}`)
-      .digest('hex');
+    const keyId = this.paymentsService.getKeyId();
+    const keySecret = this.paymentsService.getKeySecret();
 
-    const isValid =
-      generatedSignature === data.razorpay_signature ||
-      data.razorpay_signature?.startsWith('simulated_');
+    const isValid = verifyRazorpaySignature({
+      orderId: data.razorpay_order_id,
+      paymentId: data.razorpay_payment_id,
+      signature: data.razorpay_signature,
+      keySecret,
+      allowSimulated: isMockRazorpayConfig(keyId),
+    });
 
     if (!isValid) {
       throw new BadRequestException('Invalid Razorpay signature validation.');
     }
 
-    // If orderPayload is provided, save the order in database
+    // Idempotency check: avoid creating duplicate orders if verified twice or via webhook
+    const existingOrder = await this.orderModel
+      .findOne({
+        $or: [
+          { razorpayOrderId: data.razorpay_order_id },
+          { razorpayPaymentId: data.razorpay_payment_id },
+        ],
+      })
+      .exec();
+
+    if (existingOrder) {
+      return {
+        success: true,
+        orderCreated: true,
+        order: existingOrder,
+        paymentId: data.razorpay_payment_id,
+        orderId: data.razorpay_order_id,
+      };
+    }
+
+    // Enrich customer & shipping address from Razorpay Magic Checkout order/payment details
+    const rzpClient = this.paymentsService.getRazorpayClient();
+    let rzpOrder: any = null;
+    let rzpPayment: any = null;
+    if (rzpClient && !isMockRazorpayConfig(keyId)) {
+      try {
+        [rzpOrder, rzpPayment] = await Promise.all([
+          rzpClient.orders.fetch(data.razorpay_order_id).catch(() => null),
+          rzpClient.payments.fetch(data.razorpay_payment_id).catch(() => null),
+        ]);
+      } catch (err: any) {
+        this.logger.warn(`Could not fetch Razorpay details during verify: ${err?.message || err}`);
+      }
+    }
+
+    const rzpCustomer = rzpOrder?.customer_details || {};
+    const rzpShip = rzpCustomer?.shipping_address || {};
+
     let createdOrder: any = null;
+    let orderError: string | null = null;
+
     if (data.orderPayload) {
+      const payloadAddr = data.orderPayload.shippingAddress || {};
+      const mergedAddress = {
+        name:
+          rzpShip.name ||
+          rzpCustomer.name ||
+          payloadAddr.name ||
+          'Valued Customer',
+        email:
+          rzpCustomer.email ||
+          rzpPayment?.email ||
+          payloadAddr.email ||
+          'parent@tohaykids.com',
+        phone:
+          rzpShip.contact ||
+          rzpCustomer.contact ||
+          rzpPayment?.contact ||
+          payloadAddr.phone ||
+          '',
+        flat: rzpShip.line1 || payloadAddr.flat || '',
+        street: rzpShip.line2 || payloadAddr.street || '',
+        city: rzpShip.city || payloadAddr.city || '',
+        state: rzpShip.state || payloadAddr.state || '',
+        pincode: rzpShip.zipcode || payloadAddr.pincode || '',
+      };
+
+      const validUserId =
+        data.userId && /^[a-f\d]{24}$/i.test(String(data.userId))
+          ? String(data.userId)
+          : '';
+
+      const amountPaidRupees = rzpPayment?.amount
+        ? Math.round(Number(rzpPayment.amount) / 100)
+        : Number(data.orderPayload.totalAmount) || 0;
+
       try {
         const enrichedPayload = {
           ...data.orderPayload,
+          totalAmount: amountPaidRupees || data.orderPayload.totalAmount,
           paymentMethod: 'Razorpay Magic Checkout',
           paymentStatus: PaymentStatus.PAID,
           razorpayOrderId: data.razorpay_order_id,
           razorpayPaymentId: data.razorpay_payment_id,
+          shippingAddress: mergedAddress,
         };
 
-        createdOrder = await this.ordersService.createOrder(data.userId || '', enrichedPayload);
+        createdOrder = await this.ordersService.createOrder(validUserId, enrichedPayload);
 
-        // Record payment transaction
-        const txnId = `TXN-${Math.floor(10000 + Math.random() * 90000)}`;
-        await new this.paymentModel({
-          txnId,
+        await this.paymentsService.recordPaymentTransaction({
           orderId: createdOrder.id,
           customerName: createdOrder.customerName,
           amount: createdOrder.totalAmount,
           method: 'Razorpay Magic Checkout',
           status: PaymentStatus.PAID,
           gatewayTxnId: data.razorpay_payment_id,
-        }).save();
-      } catch (err) {
-        this.logger.error('Failed to create order in database after payment:', err);
+        });
+      } catch (err: any) {
+        orderError = err?.message || 'Failed to save order in database';
+        this.logger.error('Failed to create order in database after verified payment:', err);
+
+        // Always record the verified payment so transaction history is never lost
+        await this.paymentsService.recordPaymentTransaction({
+          orderId: data.razorpay_order_id,
+          customerName: mergedAddress.name,
+          amount: amountPaidRupees,
+          method: 'Razorpay Magic Checkout',
+          status: PaymentStatus.PAID,
+          gatewayTxnId: data.razorpay_payment_id,
+        });
       }
     }
 
     return {
       success: true,
+      orderCreated: Boolean(createdOrder),
+      orderError,
       order: createdOrder,
       paymentId: data.razorpay_payment_id,
       orderId: data.razorpay_order_id,

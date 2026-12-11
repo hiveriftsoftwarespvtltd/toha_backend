@@ -6,6 +6,7 @@ import { Order, OrderSchema } from '../orders/schemas/order.schema';
 import { Coupon, CouponSchema } from '../coupons/schemas/coupon.schema';
 import { Payment, PaymentSchema } from '../payments/schemas/payment.schema';
 import { OrdersModule } from '../orders/orders.module';
+import { PaymentsModule } from '../payments/payments.module';
 
 @Module({
   imports: [
@@ -15,6 +16,7 @@ import { OrdersModule } from '../orders/orders.module';
       { name: Payment.name, schema: PaymentSchema },
     ]),
     OrdersModule,
+    PaymentsModule,
   ],
   controllers: [MagicCheckoutController],
   providers: [MagicCheckoutService],

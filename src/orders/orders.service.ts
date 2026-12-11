@@ -20,7 +20,14 @@ export class OrdersService {
   ) {}
 
   async createOrder(userId: string, createOrderDto: CreateOrderDto) {
-    const user = userId ? await this.userModel.findById(userId).exec() : null;
+    let user: UserDocument | null = null;
+    if (userId && /^[a-f\d]{24}$/i.test(String(userId))) {
+      try {
+        user = await this.userModel.findById(userId).exec();
+      } catch (_) {
+        user = null;
+      }
+    }
 
     const rawItems = (createOrderDto.items && createOrderDto.items.length > 0)
       ? createOrderDto.items

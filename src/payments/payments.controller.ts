@@ -1,4 +1,15 @@
-import { Controller, Get, Post, Body, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Body,
+  Param,
+  Req,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { PaymentsService } from './payments.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -34,10 +45,36 @@ export class PaymentsController {
   @Post('verify')
   @ApiOperation({ summary: 'Verify Razorpay payment signature' })
   async verifyPayment(
-    @Body() body: { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string; orderId?: string },
+    @Body()
+    body: {
+      razorpay_order_id: string;
+      razorpay_payment_id: string;
+      razorpay_signature: string;
+      orderId?: string;
+    },
   ) {
     const data = await this.paymentsService.verifySignature(body);
     return { success: true, message: 'Payment verified successfully!', data };
+  }
+
+  @Get('order-status/:razorpayOrderId')
+  @ApiOperation({ summary: 'Check Razorpay order payment status (mobile UPI fallback recovery)' })
+  async getOrderPaymentStatus(@Param('razorpayOrderId') razorpayOrderId: string) {
+    const data = await this.paymentsService.getOrderPaymentStatus(razorpayOrderId);
+    return { success: true, message: 'Order payment status retrieved', data };
+  }
+
+  @Post('webhook')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Razorpay Webhook listener (payment.captured, order.paid, payment.failed)' })
+  async handleWebhook(
+    @Req() req: any,
+    @Headers('x-razorpay-signature') signature: string,
+    @Body() payload: any,
+  ) {
+    const rawBody = req?.rawBody || JSON.stringify(payload || {});
+    const data = await this.paymentsService.handleWebhook(rawBody, signature, payload);
+    return { success: true, message: 'Webhook processed', data };
   }
 
   @Get('admin/all')
