@@ -15,7 +15,7 @@ export class AuthService {
     @InjectModel(User.name) private userModel: Model<UserDocument>,
     private jwtService: JwtService,
     private configService: ConfigService,
-  ) {}
+  ) { }
 
   async signup(signupDto: SignupDto) {
     const email = (signupDto.email || '').trim().toLowerCase();
@@ -27,9 +27,12 @@ export class AuthService {
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(signupDto.password, salt);
 
+    const phone = (signupDto.phone || '').trim();
+
     const createdUser = new this.userModel({
       name: signupDto.name.trim(),
       email,
+      phone,
       passwordHash,
       role: Role.CUSTOMER,
     });

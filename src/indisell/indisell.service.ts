@@ -339,11 +339,11 @@ export class IndiSellService implements OnModuleInit {
       const pId = item.productId || item.product?.id || item.product?._id || item.id || item.variantId;
       const product = pId
         ? await this.productModel.findOne({
-            $or: [
-              { id: String(pId) },
-              { _id: Types.ObjectId.isValid(pId) ? new Types.ObjectId(pId) : null },
-            ].filter((c) => Object.values(c)[0] !== null),
-          }).exec()
+          $or: [
+            { id: String(pId) },
+            { _id: Types.ObjectId.isValid(pId) ? new Types.ObjectId(pId) : null },
+          ].filter((c) => Object.values(c)[0] !== null),
+        }).exec()
         : null;
 
       const qty = Math.max(1, Number(item.qty || item.quantity || 1));
@@ -434,7 +434,7 @@ export class IndiSellService implements OnModuleInit {
         },
         { upsert: true, new: true },
       );
-    } catch (_) {}
+    } catch (_) { }
 
     return quoteResult;
   }
@@ -478,7 +478,7 @@ export class IndiSellService implements OnModuleInit {
           if (stored && stored.customerName) {
             base = JSON.parse(stored.customerName);
           }
-        } catch (_) {}
+        } catch (_) { }
       }
       if (!base) {
         base = await this.executeQuote({
@@ -507,7 +507,7 @@ export class IndiSellService implements OnModuleInit {
           if (stored && stored.customerName) {
             quote = JSON.parse(stored.customerName);
           }
-        } catch (_) {}
+        } catch (_) { }
       }
       if (!quote) {
         quote = await this.executeQuote({
@@ -545,7 +545,7 @@ export class IndiSellService implements OnModuleInit {
             }
             if (parsed.ownerId) syncedOwnerId = parsed.ownerId;
           }
-        } catch (_) {}
+        } catch (_) { }
       }
     }
 
@@ -610,12 +610,12 @@ export class IndiSellService implements OnModuleInit {
         userObj.phone = cleanPhone;
         await userObj.save();
         this.logger.log(`Auto-saved verified phone ${cleanPhone} to user ${userObj.email}`);
-      } catch (_) {}
+      } catch (_) { }
     }
 
     const newOrder = new this.orderModel({
       id: orderId,
-      user: userObj ? userObj._id : new Types.ObjectId(),
+      user: userObj ? userObj._id : null,
       customerName: address?.name || userObj?.name || 'Customer',
       customerEmail: selectionEmail || userObj?.email || emailToMatch || `customer_${cleanPhone || phone || orderId}@tohay.in`,
       customerPhone: cleanPhone || phone || userObj?.phone || '',

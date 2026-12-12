@@ -15,7 +15,7 @@ export class CartService {
     @InjectModel(Product.name) private productModel: Model<ProductDocument>,
     @InjectModel(Coupon.name) private couponModel: Model<CouponDocument>,
     @InjectModel(StoreSettings.name) private settingsModel: Model<StoreSettingsDocument>,
-  ) {}
+  ) { }
 
   async getCart(userId: string) {
     let cart = await this.cartModel.findOne({ user: userId }).exec();
@@ -25,6 +25,37 @@ export class CartService {
     }
 
     return await this.calculateCartSummary(cart);
+  }
+
+  private normalizeSizeKey(size?: string): string {
+    return String(size || '').trim().toLowerCase().replace(/\s+/g, '');
+  }
+
+  private getAvailableStockForSize(product: ProductDocument, size: string): number {
+    if (!product || product.isActive === false) return 0;
+
+    const targetNorm = this.normalizeSizeKey(size);
+    const hasExplicitSizes = Array.isArray(product.sizes) && product.sizes.length > 0;
+    const inSizesList = hasExplicitSizes
+      ? product.sizes.some((s) => this.normalizeSizeKey(s) === targetNorm)
+      : false;
+
+    if (hasExplicitSizes && !inSizesList) {
+      return 0;
+    }
+
+    if (Array.isArray(product.sizeVariants) && product.sizeVariants.length > 0) {
+      const matched = product.sizeVariants.find(
+        (v: any) => this.normalizeSizeKey(v.size) === targetNorm,
+      );
+      if (matched) {
+        if (matched.isAvailable === false) return 0;
+        return Math.max(0, Math.floor(Number(matched.stock ?? 0)));
+      }
+      return hasExplicitSizes ? Math.max(0, Math.floor(Number(product.stock ?? 0))) : 0;
+    }
+
+    return Math.max(0, Math.floor(Number(product.stock ?? 0)));
   }
 
   async addItem(userId: string, itemData: { productId: string; size?: string; qty?: number; child1Size?: string; child2Size?: string }) {
@@ -39,9 +70,25 @@ export class CartService {
     }
 
     const size = itemData.size || (product.sizes && product.sizes.length > 0 ? product.sizes[0] : 'Standard');
-    const qty = itemData.qty && itemData.qty > 0 ? itemData.qty : 1;
+    const qty = itemData.qty && Number(itemData.qty) > 0 ? Math.floor(Number(itemData.qty)) : 1;
 
-    const existingIndex = cart.items.findIndex((i) => i.productId === itemData.productId && i.size === size);
+    const existingIndex = cart.items.findIndex(
+      (i) => i.productId === itemData.productId && this.normalizeSizeKey(i.size) === this.normalizeSizeKey(size),
+    );
+    const existingQty = existingIndex > -1 ? cart.items[existingIndex].qty : 0;
+    const availableStock = this.getAvailableStockForSize(product, size);
+
+    if (availableStock <= 0) {
+      throw new BadRequestException(`Sorry, size "${size}" of "${product.name}" is out of stock.`);
+    }
+
+    if (existingQty + qty > availableStock) {
+      const msg =
+        existingQty > 0
+          ? `Only ${availableStock} unit(s) available for "${product.name}" (Size: ${size}). You already have ${existingQty} in your bag.`
+          : `Only ${availableStock} unit(s) available for "${product.name}" (Size: ${size}).`;
+      throw new BadRequestException(msg);
+    }
 
     if (existingIndex > -1) {
       cart.items[existingIndex].qty += qty;
@@ -64,12 +111,29 @@ export class CartService {
     const cart = await this.cartModel.findOne({ user: userId }).exec();
     if (!cart) throw new NotFoundException('Cart not found');
 
-    const index = cart.items.findIndex((i) => i.productId === productId && i.size === size);
+    const index = cart.items.findIndex(
+      (i) => i.productId === productId && this.normalizeSizeKey(i.size) === this.normalizeSizeKey(size),
+    );
     if (index > -1) {
-      const newQty = cart.items[index].qty + delta;
+      const newQty = cart.items[index].qty + Number(delta || 0);
       if (newQty <= 0) {
         cart.items.splice(index, 1);
       } else {
+        if (Number(delta) > 0) {
+          const product = await this.productModel.findOne({ id: productId }).exec();
+          if (!product) {
+            throw new NotFoundException(`Product #${productId} not found`);
+          }
+          const availableStock = this.getAvailableStockForSize(product, cart.items[index].size || size);
+          if (availableStock <= 0) {
+            throw new BadRequestException(`Sorry, size "${size}" of "${product.name}" is out of stock.`);
+          }
+          if (newQty > availableStock) {
+            throw new BadRequestException(
+              `Only ${availableStock} unit(s) available for "${product.name}" (Size: ${size}).`,
+            );
+          }
+        }
         cart.items[index].qty = newQty;
       }
       await cart.save();

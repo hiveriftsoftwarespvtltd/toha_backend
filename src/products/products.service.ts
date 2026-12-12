@@ -126,21 +126,60 @@ export class ProductsService {
     return product;
   }
 
+  private normalizeSizeVariants(
+    variants: any[],
+    fallbackPrice = 0,
+    fallbackMrp = 0,
+  ) {
+    return variants.map((v) => {
+      const parsedStock =
+        v.stock !== undefined && v.stock !== null && v.stock !== ''
+          ? Math.max(0, Math.floor(Number(v.stock) || 0))
+          : 0;
+      const isAvailable = v.isAvailable !== false && parsedStock > 0;
+      const price = Number(v.price) || fallbackPrice || 0;
+      const mrp =
+        v.mrp !== undefined && v.mrp !== null && v.mrp !== ''
+          ? Number(v.mrp) || fallbackMrp || price
+          : fallbackMrp || price;
+
+      return {
+        ...v,
+        size: String(v.size || '').trim(),
+        price,
+        mrp,
+        stock: parsedStock,
+        isAvailable,
+      };
+    });
+  }
+
+  private computeTotalVariantStock(sizeVariants: any[]): number {
+    return sizeVariants.reduce((sum, v) => {
+      if (v.isAvailable === false) return sum;
+      return sum + Math.max(0, Math.floor(Number(v.stock) || 0));
+    }, 0);
+  }
+
   async create(createProductDto: CreateProductDto) {
     const customId = createProductDto.id || createProductDto.sku || `th-${Date.now().toString().slice(-4)}`;
     const slug = (createProductDto.name || 'product').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
 
-    const sizeVariants = Array.isArray(createProductDto.sizeVariants) && createProductDto.sizeVariants.length > 0
-      ? createProductDto.sizeVariants
-      : [];
-
-    let sizes = createProductDto.sizes && createProductDto.sizes.length > 0
-      ? createProductDto.sizes
-      : (sizeVariants.length > 0 ? sizeVariants.map((v) => v.size) : ['0-2Y', '2-4Y', '4-6Y', '6-8Y']);
-
     let price = createProductDto.price;
     let mrp = createProductDto.mrp;
     let stock = createProductDto.stock;
+
+    const rawVariants = Array.isArray(createProductDto.sizeVariants) && createProductDto.sizeVariants.length > 0
+      ? createProductDto.sizeVariants
+      : [];
+
+    const sizeVariants = rawVariants.length > 0
+      ? this.normalizeSizeVariants(rawVariants, Number(price) || 0, Number(mrp) || 0)
+      : [];
+
+    const sizes = createProductDto.sizes && createProductDto.sizes.length > 0
+      ? createProductDto.sizes
+      : (sizeVariants.length > 0 ? sizeVariants.map((v) => v.size) : ['0-2Y', '2-4Y', '4-6Y', '6-8Y']);
 
     if (sizeVariants.length > 0) {
       // Derive starting price from variants if not set or 0
@@ -152,13 +191,11 @@ export class ProductsService {
       if (!mrp && variantMrps.length > 0) {
         mrp = Math.min(...variantMrps);
       }
-      const totalVariantStock = sizeVariants.reduce((sum, v) => sum + (Number(v.stock) || 0), 0);
-      if (stock === undefined || stock === null) {
-        stock = totalVariantStock;
-      }
+      stock = this.computeTotalVariantStock(sizeVariants);
     }
 
     const newProduct = new this.productModel({
+      ...createProductDto,
       id: customId,
       slug,
       ageRange: createProductDto.ageRange || '0-8',
@@ -172,7 +209,6 @@ export class ProductsService {
       rating: 4.8,
       reviewsCount: 1,
       isActive: true,
-      ...createProductDto,
     });
 
     return await newProduct.save();
@@ -182,7 +218,12 @@ export class ProductsService {
     const fieldsToUpdate: any = { ...updateFields };
 
     if (Array.isArray(updateFields.sizeVariants) && updateFields.sizeVariants.length > 0) {
-      const sizeVariants = updateFields.sizeVariants;
+      const sizeVariants = this.normalizeSizeVariants(
+        updateFields.sizeVariants,
+        Number(fieldsToUpdate.price) || 0,
+        Number(fieldsToUpdate.mrp) || 0,
+      );
+      fieldsToUpdate.sizeVariants = sizeVariants;
       fieldsToUpdate.sizes = Array.from(new Set([
         ...(updateFields.sizes || []),
         ...sizeVariants.map((v) => v.size),
@@ -192,6 +233,7 @@ export class ProductsService {
       if ((!fieldsToUpdate.price || fieldsToUpdate.price === 0) && variantPrices.length > 0) {
         fieldsToUpdate.price = Math.min(...variantPrices);
       }
+      fieldsToUpdate.stock = this.computeTotalVariantStock(sizeVariants);
     }
 
     const product = await this.productModel.findOneAndUpdate({ id }, fieldsToUpdate, { new: true }).exec();

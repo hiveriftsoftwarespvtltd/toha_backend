@@ -20,7 +20,107 @@ export class OrdersService {
     @InjectModel(User.name) private userModel: Model<UserDocument>,
     @InjectModel(InventoryAdjustment.name) private inventoryModel: Model<InventoryAdjustmentDocument>,
     @InjectModel(StoreSettings.name) private settingsModel: Model<StoreSettingsDocument>,
-  ) {}
+  ) { }
+
+  private normalizeSizeKey(size?: string): string {
+    return String(size || '').trim().toLowerCase().replace(/\s+/g, '');
+  }
+
+  private async findProductByIdentifier(pId: any): Promise<ProductDocument | null> {
+    if (!pId) return null;
+    let product = await this.productModel.findOne({ id: String(pId) }).exec();
+    if (!product && /^[a-f\d]{24}$/i.test(String(pId))) {
+      try {
+        product = await this.productModel.findById(pId).exec();
+      } catch (_) { }
+    }
+    return product;
+  }
+
+  private getAvailableStockForSize(product: ProductDocument, size: string): {
+    availableStock: number;
+    matchedVariant: any | null;
+  } {
+    if (!product || product.isActive === false) {
+      return { availableStock: 0, matchedVariant: null };
+    }
+
+    const targetNorm = this.normalizeSizeKey(size);
+    const hasExplicitSizes = Array.isArray(product.sizes) && product.sizes.length > 0;
+    const inSizesList = hasExplicitSizes
+      ? product.sizes.some((s) => this.normalizeSizeKey(s) === targetNorm)
+      : false;
+
+    if (hasExplicitSizes && !inSizesList) {
+      return { availableStock: 0, matchedVariant: null };
+    }
+
+    if (Array.isArray(product.sizeVariants) && product.sizeVariants.length > 0) {
+      const matched = product.sizeVariants.find(
+        (v) => this.normalizeSizeKey(v.size) === targetNorm,
+      );
+      if (matched) {
+        if (matched.isAvailable === false) {
+          return { availableStock: 0, matchedVariant: matched };
+        }
+        return {
+          availableStock: Math.max(0, Math.floor(Number(matched.stock ?? 0))),
+          matchedVariant: matched,
+        };
+      }
+      return {
+        availableStock: hasExplicitSizes ? Math.max(0, Math.floor(Number(product.stock ?? 0))) : 0,
+        matchedVariant: null,
+      };
+    }
+
+    return {
+      availableStock: Math.max(0, Math.floor(Number(product.stock ?? 0))),
+      matchedVariant: null,
+    };
+  }
+
+  /**
+   * Validates aggregated stock across all items (including duplicate product+size rows)
+   * before payment initiation or order placement.
+   */
+  async validateStockForItems(items: any[]) {
+    if (!Array.isArray(items) || items.length === 0) return;
+
+    const aggregated = new Map<string, { pId: string; size: string; qty: number }>();
+    for (const item of items) {
+      const pId = String(
+        item.productId || item.sku || item.product?.id || item.product?._id || item.id || '',
+      ).trim();
+      if (!pId) continue;
+      const size = String(item.size || item.variant_id || 'Standard').trim();
+      const qty = Math.max(1, Math.floor(Number(item.qty ?? item.quantity ?? 1) || 1));
+      const key = `${pId}::${this.normalizeSizeKey(size)}`;
+      const prev = aggregated.get(key);
+      if (prev) {
+        prev.qty += qty;
+      } else {
+        aggregated.set(key, { pId, size, qty });
+      }
+    }
+
+    for (const entry of aggregated.values()) {
+      const product = await this.findProductByIdentifier(entry.pId);
+      if (!product) continue;
+
+      const { availableStock } = this.getAvailableStockForSize(product, entry.size);
+      if (availableStock <= 0) {
+        throw new BadRequestException(
+          `Sorry, size "${entry.size}" of "${product.name}" is out of stock.`,
+        );
+      }
+      if (availableStock < entry.qty) {
+        throw new BadRequestException(
+          `Only ${availableStock} unit(s) available for "${product.name}" (Size: ${entry.size}).`,
+        );
+      }
+    }
+  }
 
   async createOrder(userId: string, createOrderDto: CreateOrderDto) {
     let user: UserDocument | null = null;
@@ -47,27 +147,28 @@ export class OrdersService {
       throw new BadRequestException('Cart is empty. Please add items before checking out.');
     }
 
+    // Validate all requested quantities against size-wise stock before deducting anything
+    await this.validateStockForItems(itemsToProcess);
+
     const orderItems: any[] = [];
     let subtotal = 0;
 
     for (const item of itemsToProcess) {
       const pId = item.productId || item.product?.id || item.product?._id || item.id;
-      let product = pId ? await this.productModel.findOne({ id: pId }).exec() : null;
-      if (!product && pId) {
-        try {
-          product = await this.productModel.findById(pId).exec();
-        } catch (_) {}
-      }
+      const product = await this.findProductByIdentifier(pId);
 
-      const itemQty = Number(item.qty) || 1;
+      const itemQty = Math.max(1, Math.floor(Number(item.qty) || 1));
+      const itemSize = item.size || 'Standard';
       let itemPrice = product
         ? product.price
         : (Number(item.baseUnitPrice) || Number(item.product?.price) || Number(item.price) || 0);
 
-      // Check for size-specific variant price
+      // Check for size-specific variant price & stock
       let matchedVariant: any = null;
       if (product && Array.isArray(product.sizeVariants) && product.sizeVariants.length > 0) {
-        matchedVariant = product.sizeVariants.find((v) => v.size === item.size);
+        matchedVariant = product.sizeVariants.find(
+          (v) => this.normalizeSizeKey(v.size) === this.normalizeSizeKey(itemSize),
+        );
         if (matchedVariant && matchedVariant.price) {
           itemPrice = matchedVariant.price;
         }
@@ -85,35 +186,54 @@ export class OrdersService {
         name: itemName,
         price: itemPrice,
         qty: itemQty,
-        size: item.size || 'Standard',
+        size: itemSize,
         image: itemImage,
       });
 
       if (product) {
-        // If matched size variant exists, check and deduct variant stock
-        if (matchedVariant) {
-          if (matchedVariant.isAvailable === false || matchedVariant.stock < itemQty) {
-            throw new BadRequestException(`Sorry, size "${item.size}" of "${product.name}" is out of stock.`);
+        const prevProductStock = Math.max(0, Math.floor(Number(product.stock ?? 0)));
+        let prevTrackedStock = prevProductStock;
+        let newTrackedStock = prevProductStock;
+
+        if (Array.isArray(product.sizeVariants) && product.sizeVariants.length > 0 && matchedVariant) {
+          if (matchedVariant.isAvailable === false || Number(matchedVariant.stock ?? 0) < itemQty) {
+            throw new BadRequestException(
+              `Sorry, size "${itemSize}" of "${product.name}" has only ${Math.max(0, Number(matchedVariant.stock ?? 0))} unit(s) available.`,
+            );
           }
-          matchedVariant.stock = Math.max(0, matchedVariant.stock - itemQty);
+          prevTrackedStock = Math.max(0, Math.floor(Number(matchedVariant.stock ?? 0)));
+          newTrackedStock = Math.max(0, prevTrackedStock - itemQty);
+          matchedVariant.stock = newTrackedStock;
+          if (newTrackedStock <= 0) {
+            matchedVariant.isAvailable = false;
+          }
+          product.markModified('sizeVariants');
+
+          // Keep product.stock synchronized as total available stock across all sizes
+          product.stock = product.sizeVariants.reduce((sum, v: any) => {
+            if (v.isAvailable === false) return sum;
+            return sum + Math.max(0, Math.floor(Number(v.stock) || 0));
+          }, 0);
+        } else {
+          if (prevProductStock < itemQty) {
+            throw new BadRequestException(
+              `Sorry, "${product.name}" is currently out of stock (Available: ${prevProductStock} units).`,
+            );
+          }
+          newTrackedStock = Math.max(0, prevProductStock - itemQty);
+          product.stock = newTrackedStock;
         }
 
-        if (product.stock < itemQty) {
-          throw new BadRequestException(`Sorry, "${product.name}" is currently out of stock (Available: ${product.stock} units).`);
-        }
-        const prevStock = product.stock;
-        const newStock = Math.max(0, prevStock - itemQty);
-        product.stock = newStock;
         await product.save();
 
         await new this.inventoryModel({
           productId: product.id,
           productName: product.name,
-          previousStock: prevStock,
+          previousStock: prevTrackedStock,
           adjustment: -itemQty,
-          newStock,
+          newStock: newTrackedStock,
           type: StockAdjustmentType.SALE,
-          reason: `Customer Order Placement (${item.size || 'Default'})`,
+          reason: `Customer Order Placement (${itemSize})`,
         }).save();
       }
     }
@@ -185,8 +305,89 @@ export class OrdersService {
     return savedOrder;
   }
 
+  private escapeRegex(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  private isPlaceholderEmail(email?: string): boolean {
+    const clean = String(email || '').trim().toLowerCase();
+    return (
+      !clean ||
+      clean === 'parent@tohaykids.com' ||
+      clean === 'tohaykids@gmail.com'
+    );
+  }
+
+  private normalizeIndianPhone10(phone?: string): string {
+    const digits = String(phone || '').replace(/\D/g, '');
+    if (digits.length < 10) return '';
+    const last10 = digits.slice(-10);
+    if (last10 === '9876543210' || /^0+$/.test(last10)) return '';
+    return last10;
+  }
+
+  private buildFlexiblePhoneRegex(last10: string): RegExp {
+    const pattern = last10.split('').join('\\D*');
+    return new RegExp(`${pattern}$`);
+  }
+
+  private buildGuestOrderConditions(user: UserDocument | null): any[] {
+    if (!user) return [];
+    const identityFilters: any[] = [];
+
+    const cleanEmail = String(user.email || '').trim().toLowerCase();
+    if (!this.isPlaceholderEmail(cleanEmail)) {
+      identityFilters.push({
+        customerEmail: new RegExp(`^${this.escapeRegex(cleanEmail)}$`, 'i'),
+      });
+    }
+
+    const phone10 = this.normalizeIndianPhone10(user.phone);
+    if (phone10) {
+      identityFilters.push({
+        customerPhone: this.buildFlexiblePhoneRegex(phone10),
+      });
+    }
+
+    if (identityFilters.length === 0) return [];
+
+    // Only match unclaimed guest orders so an order owned by another account is never exposed
+    return [
+      {
+        $and: [
+          { $or: [{ user: null }, { user: { $exists: false } }] },
+          { $or: identityFilters },
+        ],
+      },
+    ];
+  }
+
   async findCustomerOrders(userId: string) {
-    return await this.orderModel.find({ user: userId }).sort({ createdAt: -1 }).exec();
+    let user: UserDocument | null = null;
+    if (userId && /^[a-f\d]{24}$/i.test(String(userId))) {
+      try {
+        user = await this.userModel.findById(userId).exec();
+      } catch (_) {
+        user = null;
+      }
+    }
+
+    const ownerFilter = user ? user._id : userId;
+    const guestConditions = this.buildGuestOrderConditions(user);
+
+    // Claim any matching guest orders onto this authenticated user's account
+    if (user && guestConditions.length > 0) {
+      await this.orderModel
+        .updateMany({ $or: guestConditions }, { $set: { user: user._id } })
+        .exec();
+    }
+
+    const queryFilter =
+      guestConditions.length > 0
+        ? { $or: [{ user: ownerFilter }, ...guestConditions] }
+        : { user: ownerFilter };
+
+    return await this.orderModel.find(queryFilter).sort({ createdAt: -1 }).exec();
   }
 
   async findOrderById(id: string) {
@@ -269,8 +470,28 @@ export class OrdersService {
   }
 
   async cancelOrder(userId: string, orderId: string) {
-    const order = await this.orderModel.findOne({ id: orderId, user: userId }).exec();
+    let user: UserDocument | null = null;
+    if (userId && /^[a-f\d]{24}$/i.test(String(userId))) {
+      try {
+        user = await this.userModel.findById(userId).exec();
+      } catch (_) {
+        user = null;
+      }
+    }
+
+    const ownerFilter = user ? user._id : userId;
+    const guestConditions = this.buildGuestOrderConditions(user);
+    const ownershipFilter =
+      guestConditions.length > 0
+        ? { id: orderId, $or: [{ user: ownerFilter }, ...guestConditions] }
+        : { id: orderId, user: ownerFilter };
+
+    const order = await this.orderModel.findOne(ownershipFilter).exec();
     if (!order) throw new NotFoundException(`Order #${orderId} not found`);
+
+    if (!order.user && user) {
+      order.user = user._id as any;
+    }
 
     order.orderStatus = OrderStatus.CANCELLED;
     order.timeline.push({

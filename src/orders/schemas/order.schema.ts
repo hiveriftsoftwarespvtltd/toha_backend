@@ -109,10 +109,10 @@ export class Order {
   @Prop({ required: true })
   customerName: string;
 
-  @Prop({ required: true })
+  @Prop({ required: true, index: true })
   customerEmail: string;
 
-  @Prop({ default: '' })
+  @Prop({ default: '', index: true })
   customerPhone: string;
 
   @Prop({ type: [OrderItemSchema], required: true })

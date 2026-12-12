@@ -17,7 +17,7 @@ export class MagicCheckoutService {
     private paymentsService: PaymentsService,
     @InjectModel(Order.name) private orderModel: Model<OrderDocument>,
     @InjectModel(Coupon.name) private couponModel: Model<CouponDocument>,
-  ) {}
+  ) { }
 
   /**
    * 1. Shipping Serviceability API
@@ -59,18 +59,18 @@ export class MagicCheckoutService {
         cod_amount: 0,
         shipping_methods: isValidPin
           ? [
-              {
-                id: 'standard_delivery',
-                name: 'Express Delivery (Included)',
-                description: 'Delivery in 2-4 business days across India',
-                serviceable: true,
-                shipping_fee: shippingChargeInPaise,
-                cod: false,
-                cod_fee: 0,
-                charge: shippingChargeInPaise,
-                summary: 'Delivery in 2-4 business days across India',
-              },
-            ]
+            {
+              id: 'standard_delivery',
+              name: 'Express Delivery (Included)',
+              description: 'Delivery in 2-4 business days across India',
+              serviceable: true,
+              shipping_fee: shippingChargeInPaise,
+              cod: false,
+              cod_fee: 0,
+              charge: shippingChargeInPaise,
+              summary: 'Delivery in 2-4 business days across India',
+            },
+          ]
           : [],
       };
     });
@@ -201,6 +201,16 @@ export class MagicCheckoutService {
     notes?: Record<string, string>;
     line_items?: any[];
   }) {
+    if (Array.isArray(payload.line_items) && payload.line_items.length > 0) {
+      await this.ordersService.validateStockForItems(
+        payload.line_items.map((li) => ({
+          productId: li.sku || li.productId,
+          size: li.variant_id || li.size || 'Standard',
+          qty: li.quantity || li.qty || 1,
+        })),
+      );
+    }
+
     const receipt = payload.receipt || `magic_${Date.now()}`;
     return await this.paymentsService.createRazorpayOrder(
       payload.amount,

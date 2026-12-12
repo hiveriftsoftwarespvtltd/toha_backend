@@ -538,6 +538,11 @@ export class DelhiveryService implements OnModuleInit {
         data?.rmk ||
         data?.error ||
         'Delhivery rejected shipment manifestation payload.';
+      if (/insufficient\s+balance/i.test(reason)) {
+        throw new BadRequestException(
+          `Delhivery One wallet balance is insufficient to manifest this shipment. Please recharge your Delhivery wallet and retry. (${reason})`,
+        );
+      }
       throw new BadRequestException(`Delhivery shipment creation failed: ${reason}`);
     }
 
