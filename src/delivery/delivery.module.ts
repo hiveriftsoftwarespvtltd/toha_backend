@@ -5,7 +5,12 @@ import {
   StoreSettings,
   StoreSettingsSchema,
 } from '../settings/schemas/settings.schema';
+import {
+  ReturnRequest,
+  ReturnRequestSchema,
+} from '../returns/schemas/return.schema';
 import { DelhiveryService } from './delhivery.service';
+import { DeliverySyncScheduler } from './delivery-sync.scheduler';
 import { DeliveryController } from './delivery.controller';
 import { DeliveryShipment, DeliveryShipmentSchema } from './delivery.schema';
 import { DeliveryService } from './delivery.service';
@@ -16,10 +21,11 @@ import { DeliveryService } from './delivery.service';
       { name: Order.name, schema: OrderSchema },
       { name: DeliveryShipment.name, schema: DeliveryShipmentSchema },
       { name: StoreSettings.name, schema: StoreSettingsSchema },
+      { name: ReturnRequest.name, schema: ReturnRequestSchema },
     ]),
   ],
   controllers: [DeliveryController],
-  providers: [DeliveryService, DelhiveryService],
-  exports: [DeliveryService, DelhiveryService],
+  providers: [DeliveryService, DelhiveryService, DeliverySyncScheduler],
+  exports: [DeliveryService, DelhiveryService, DeliverySyncScheduler],
 })
 export class DeliveryModule {}

@@ -9,6 +9,12 @@ export class DeliveryShipment {
   @Prop({ required: true, unique: true, index: true })
   orderId: string;
 
+  @Prop({ default: 'FORWARD' })
+  shipmentType: string; // 'FORWARD' | 'REVERSE'
+
+  @Prop({ default: '', index: true })
+  parentOrderId: string;
+
   @Prop({ default: 'DELHIVERY', index: true })
   provider: string;
 

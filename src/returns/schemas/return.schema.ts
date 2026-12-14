@@ -12,8 +12,8 @@ export class ReturnRequest {
   @Prop({ required: true, index: true })
   orderId: string;
 
-  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: true, index: true })
-  user: MongooseSchema.Types.ObjectId;
+  @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User', required: false, index: true })
+  user?: MongooseSchema.Types.ObjectId;
 
   @Prop({ required: true })
   customerName: string;
@@ -27,6 +27,9 @@ export class ReturnRequest {
   @Prop({ required: true, type: Number })
   refundAmount: number;
 
+  @Prop({ default: 'RETURN' })
+  type: string; // 'RETURN' | 'EXCHANGE'
+
   @Prop({ required: true })
   reason: string;
 
@@ -35,6 +38,12 @@ export class ReturnRequest {
 
   @Prop({ default: '' })
   adminNotes: string;
+
+  @Prop({ default: '' })
+  reverseAwbNumber: string;
+
+  @Prop({ default: '' })
+  reverseDeliveryStatus: string;
 }
 
 export const ReturnRequestSchema = SchemaFactory.createForClass(ReturnRequest);

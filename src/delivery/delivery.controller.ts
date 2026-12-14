@@ -20,14 +20,22 @@ import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { UserDocument } from '../users/schemas/user.schema';
 import { DeliveryService } from './delivery.service';
+import { DeliverySyncScheduler } from './delivery-sync.scheduler';
 import { CalculateShippingDto } from './dto/calculate-shipping.dto';
-import { CreateShipmentDto, PickupRequestDto } from './dto/create-shipment.dto';
+import {
+  CreateReversePickupDto,
+  CreateShipmentDto,
+  PickupRequestDto,
+} from './dto/create-shipment.dto';
 import { TrackingQueryDto } from './dto/tracking.dto';
 
 @ApiTags('Delivery & Logistics (Delhivery B2C)')
 @Controller('delivery')
 export class DeliveryController {
-  constructor(private readonly deliveryService: DeliveryService) {}
+  constructor(
+    private readonly deliveryService: DeliveryService,
+    private readonly deliverySyncScheduler: DeliverySyncScheduler,
+  ) {}
 
   @Get('config-status')
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -35,7 +43,10 @@ export class DeliveryController {
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Admin: Check Delhivery configuration health (without exposing tokens)' })
   getConfigStatus() {
-    const data = this.deliveryService.getConfigStatus();
+    const data = {
+      ...this.deliveryService.getConfigStatus(),
+      autoSync: this.deliverySyncScheduler.getStatus(),
+    };
     return {
       success: true,
       message: 'Delhivery configuration status retrieved',
@@ -110,6 +121,72 @@ export class DeliveryController {
       message: data.alreadyAssigned
         ? `AWB ${data.awbNumber} is already linked to Order #${orderId}`
         : `AWB ${data.awbNumber} linked to Order #${orderId}`,
+      data,
+    };
+  }
+
+  @Post('shipments/:orderId/cancel')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin: Cancel active Delhivery B2C shipment for an order' })
+  async cancelShipment(
+    @Param('orderId') orderId: string,
+    @Body('reason') reason?: string,
+  ) {
+    const data = await this.deliveryService.cancelShipment(orderId, reason);
+    return {
+      success: true,
+      message: data.alreadyCancelled
+        ? `Delhivery shipment (AWB ${data.awbNumber}) for Order #${orderId} was already cancelled.`
+        : `Delhivery shipment (AWB ${data.awbNumber}) cancelled for Order #${orderId}.`,
+      data,
+    };
+  }
+
+  @Post('reverse-shipments')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin: Create Delhivery B2C Reverse Pickup (RVP) for Return or Exchange' })
+  async createReversePickup(@Body() dto: CreateReversePickupDto) {
+    const data = await this.deliveryService.createReversePickup(dto);
+    return {
+      success: true,
+      message: data.message,
+      data,
+    };
+  }
+
+  @Post('reverse-shipments/:orderId/sync')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin: Sync live Delhivery tracking status for Reverse Pickup (RVP)' })
+  async syncReverseTracking(@Param('orderId') orderId: string) {
+    const data = await this.deliveryService.syncReverseTracking(orderId);
+    return {
+      success: true,
+      message: data.message || `Reverse tracking synced for Order #${orderId}`,
+      data,
+    };
+  }
+
+  @Post('reverse-shipments/:orderId/cancel')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin: Cancel active Delhivery Reverse Pickup (RVP)' })
+  async cancelReversePickup(
+    @Param('orderId') orderId: string,
+    @Body('reason') reason?: string,
+  ) {
+    const data = await this.deliveryService.cancelReversePickup(orderId, reason);
+    return {
+      success: true,
+      message: data.alreadyCancelled
+        ? `Reverse pickup (AWB ${data.awbNumber}) for Order #${orderId} was already cancelled.`
+        : `Reverse pickup (AWB ${data.awbNumber}) cancelled for Order #${orderId}.`,
       data,
     };
   }
@@ -200,6 +277,23 @@ export class DeliveryController {
     return {
       success: true,
       message: data.message || `Live tracking refreshed for Order #${orderId}`,
+      data,
+    };
+  }
+
+  @Post('sync-all')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin: Sync all active Delhivery Forward & Reverse shipments' })
+  async syncAllActiveShipments() {
+    const data = await this.deliverySyncScheduler.runScheduledSync('manual');
+    const summary = data && !('skipped' in data)
+      ? `Synced ${data.forwardUpdated}/${data.forwardChecked} forward and ${data.reverseUpdated}/${data.reverseChecked} reverse shipments`
+      : 'Sync already in progress';
+    return {
+      success: true,
+      message: summary,
       data,
     };
   }

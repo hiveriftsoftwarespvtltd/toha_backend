@@ -5,13 +5,18 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import { DeliveryStatus, OrderStatus, PaymentStatus } from '../common/enums';
+import { DeliveryStatus, OrderStatus, PaymentStatus, ReturnStatus } from '../common/enums';
 import { Order, OrderDocument } from '../orders/schemas/order.schema';
+import {
+  ReturnRequest,
+  ReturnRequestDocument,
+} from '../returns/schemas/return.schema';
 import {
   StoreSettings,
   StoreSettingsDocument,
@@ -25,7 +30,11 @@ import {
   DeliveryShipmentDocument,
 } from './delivery.schema';
 import { CalculateShippingDto } from './dto/calculate-shipping.dto';
-import { CreateShipmentDto, PickupRequestDto } from './dto/create-shipment.dto';
+import {
+  CreateReversePickupDto,
+  CreateShipmentDto,
+  PickupRequestDto,
+} from './dto/create-shipment.dto';
 
 export interface TrackingEventItem {
   status: string;
@@ -51,6 +60,9 @@ export class DeliveryService {
     private readonly settingsModel: Model<StoreSettingsDocument>,
     private readonly delhiveryService: DelhiveryService,
     private readonly configService: ConfigService,
+    @Optional()
+    @InjectModel(ReturnRequest.name)
+    private readonly returnModel?: Model<ReturnRequestDocument>,
   ) {}
 
   getConfigStatus() {
@@ -132,17 +144,681 @@ export class DeliveryService {
 
   async getOrderDeliveryInfo(orderId: string) {
     const order = await this.findOrderOrThrow(orderId);
-    const shipment = await this.shipmentModel.findOne({ orderId: order.id }).exec();
+    const [shipment, reverseShipment] = await Promise.all([
+      this.shipmentModel.findOne({ orderId: order.id }).exec(),
+      this.shipmentModel.findOne({ orderId: `RVP-${order.id}` }).exec(),
+    ]);
     const eligibility = this.evaluateOrderEligibility(order);
+    const reverseEligibility = this.evaluateReverseEligibility(order);
     const configStatus = this.delhiveryService.getConfigurationStatus();
     const paymentInfo = this.resolvePaymentInfo(order);
 
     return {
       order,
       shipment: shipment || null,
+      reverseShipment: reverseShipment || null,
       eligibility,
+      reverseEligibility,
       paymentInfo,
       configStatus,
+    };
+  }
+
+  /**
+   * Shared manifest preparation for both Forward and Reverse (RVP) Delhivery orders.
+   */
+  private async prepareManifestContext(order: OrderDocument, prefetchWaybill = false) {
+    const { warehouse } = this.delhiveryService.validateRuntimeConfig(
+      true,
+      Boolean(prefetchWaybill),
+      true,
+    );
+    const storeSettings = await this.settingsModel.findOne().exec().catch(() => null);
+
+    const warehousePhone = this.sanitizeIndianPhone(
+      warehouse.phone || storeSettings?.supportPhone || '',
+    );
+    if (!warehousePhone) {
+      throw new BadRequestException(
+        'Warehouse contact phone is missing. Configure DELHIVERY_PICKUP_PHONE in backend .env or supportPhone in StoreSettings.',
+      );
+    }
+
+    const customerName = String(order.customerName || '').trim();
+    const customerPhone = this.sanitizeIndianPhone(order.customerPhone || '');
+    if (!customerName) {
+      throw new BadRequestException('Customer name is missing on the order.');
+    }
+    if (!customerPhone) {
+      throw new BadRequestException(
+        `Order #${order.id} does not have a valid 10-digit Indian customer phone number required by Delhivery.`,
+      );
+    }
+
+    const addr = order.shippingAddress || ({} as any);
+    const deliveryPin = this.delhiveryService.validateIndianPincode(addr.pincode || '');
+    const fullAddress = [addr.flat, addr.street].filter(Boolean).join(', ').trim();
+    const deliveryCity = String(addr.city || '').trim();
+    const deliveryState = String(addr.state || '').trim();
+
+    if (!fullAddress || !deliveryCity || !deliveryState) {
+      throw new BadRequestException(
+        `Order #${order.id} has an incomplete address (street, city, state are required).`,
+      );
+    }
+
+    if (!Array.isArray(order.items) || order.items.length === 0) {
+      throw new BadRequestException(`Order #${order.id} has no line items.`);
+    }
+
+    const productsDescription = order.items
+      .map((item) => {
+        const sizeSuffix = item.size ? ` (${item.size})` : '';
+        return `${item.name}${sizeSuffix} x${item.qty}`;
+      })
+      .join(', ')
+      .slice(0, 250);
+
+    const totalQty =
+      Number(order.itemsCount) ||
+      order.items.reduce((acc, item) => acc + (Number(item.qty) || 1), 0);
+
+    const orderCreatedAt = (order as any).createdAt
+      ? new Date((order as any).createdAt)
+      : new Date();
+
+    return {
+      warehouse,
+      warehousePhone,
+      storeSettings,
+      customerName,
+      customerPhone,
+      deliveryPin,
+      fullAddress,
+      deliveryCity,
+      deliveryState,
+      productsDescription,
+      totalQty,
+      orderDateStr: orderCreatedAt.toISOString().split('T')[0],
+    };
+  }
+
+  /**
+   * Create a Delhivery B2C Reverse Pickup (RVP) shipment using payment_mode: "Pickup".
+   * Stores reverse AWB/status separately without overwriting forward delivery details.
+   */
+  async createReversePickup(dto: CreateReversePickupDto) {
+    const order = await this.findOrderOrThrow(dto.orderId);
+    const reverseEligibility = this.evaluateReverseEligibility(order);
+    if (!reverseEligibility.eligible) {
+      throw new BadRequestException(
+        reverseEligibility.reasons[0] || 'Order is not eligible for reverse pickup.',
+      );
+    }
+
+    const rvpOrderKey = `RVP-${order.id}`;
+    const existingReverse = await this.shipmentModel
+      .findOne({ orderId: rvpOrderKey })
+      .exec();
+
+    const hasActiveReverse =
+      order.reverseDeliveryProvider === 'DELHIVERY' &&
+      Boolean(order.reverseAwbNumber) &&
+      order.reverseDeliveryStatus &&
+      order.reverseDeliveryStatus !== DeliveryStatus.NOT_SHIPPED &&
+      order.reverseDeliveryStatus !== DeliveryStatus.CANCELLED;
+
+    if (
+      hasActiveReverse ||
+      (existingReverse &&
+        existingReverse.awbNumber &&
+        existingReverse.status !== DeliveryStatus.NOT_SHIPPED &&
+        existingReverse.status !== DeliveryStatus.CANCELLED)
+    ) {
+      if (
+        dto.idempotencyKey &&
+        existingReverse?.idempotencyKey &&
+        existingReverse.idempotencyKey === dto.idempotencyKey
+      ) {
+        return {
+          idempotentReplay: true,
+          alreadyExists: true,
+          message: `Reverse pickup already exists for Order #${order.id} (AWB: ${existingReverse.awbNumber || order.reverseAwbNumber}).`,
+          awbNumber: existingReverse.awbNumber || order.reverseAwbNumber,
+          order,
+          shipment: existingReverse,
+        };
+      }
+      throw new ConflictException(
+        `Reverse pickup already created for Order #${order.id} with AWB ${order.reverseAwbNumber || existingReverse?.awbNumber}.`,
+      );
+    }
+
+    let lockedShipment: DeliveryShipmentDocument | null = null;
+    try {
+      lockedShipment = await this.shipmentModel
+        .findOneAndUpdate(
+          {
+            orderId: rvpOrderKey,
+            isCreatingLock: { $ne: true },
+            $or: [
+              { status: DeliveryStatus.NOT_SHIPPED },
+              { status: DeliveryStatus.CANCELLED },
+              { status: { $exists: false } },
+            ],
+          },
+          {
+            $set: {
+              isCreatingLock: true,
+              shipmentType: 'REVERSE',
+              parentOrderId: order.id,
+              provider: 'DELHIVERY',
+              environment: this.delhiveryService.getEnvironment(),
+              lastApiAction: 'createReversePickup',
+              lastApiError: '',
+            },
+            $setOnInsert: {
+              orderId: rvpOrderKey,
+              status: DeliveryStatus.NOT_SHIPPED,
+            },
+          },
+          { upsert: true, new: true },
+        )
+        .exec();
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        throw new ConflictException(
+          `Reverse pickup creation for Order #${order.id} is already in progress.`,
+        );
+      }
+      throw err;
+    }
+
+    if (!lockedShipment) {
+      throw new ConflictException(
+        `Reverse pickup creation for Order #${order.id} is already in progress.`,
+      );
+    }
+
+    try {
+      const ctx = await this.prepareManifestContext(order, Boolean(dto.prefetchWaybill));
+      const serviceability = await this.delhiveryService.checkServiceability(ctx.deliveryPin);
+      if (!serviceability.serviceable) {
+        throw new BadRequestException(
+          `Customer pincode ${ctx.deliveryPin} is not serviceable for Delhivery reverse pickup (${serviceability.environment}).`,
+        );
+      }
+
+      let waybillToUse = '';
+      if (dto.prefetchWaybill) {
+        waybillToUse = await this.delhiveryService.fetchWaybill();
+        await this.assertAwbUniqueForOrder(waybillToUse, order.id);
+      }
+
+      const weight = Number(dto.packageWeight) || Number(order.packageWeight) || 500;
+      const length = Number(dto.packageLength) || Number(order.packageLength) || 28;
+      const breadth = Number(dto.packageBreadth) || Number(order.packageBreadth) || 22;
+      const height = Number(dto.packageHeight) || Number(order.packageHeight) || 3;
+      const shippingMode = dto.shippingMode || 'Express';
+      const reverseType = dto.type || 'RETURN';
+      const reverseReason =
+        String(dto.reason || '').trim() ||
+        (reverseType === 'EXCHANGE' ? 'Size / product exchange pickup' : 'Customer return pickup');
+
+      const rvpShipmentEntry: Record<string, any> = {
+        name: ctx.customerName,
+        add: ctx.fullAddress,
+        pin: ctx.deliveryPin,
+        city: ctx.deliveryCity,
+        state: ctx.deliveryState,
+        country: 'India',
+        phone: ctx.customerPhone,
+        order: rvpOrderKey,
+        payment_mode: 'Pickup',
+        return_name: ctx.warehouse.name,
+        return_pin: ctx.warehouse.pincode,
+        return_city: ctx.warehouse.city,
+        return_phone: ctx.warehousePhone,
+        return_add: ctx.warehouse.address,
+        return_state: ctx.warehouse.state,
+        return_country: ctx.warehouse.country || 'India',
+        products_desc: `${reverseType === 'EXCHANGE' ? '[EXCHANGE] ' : '[RETURN] '}${ctx.productsDescription}`.slice(0, 250),
+        hsn_code: '',
+        cod_amount: '0',
+        order_date: ctx.orderDateStr,
+        total_amount: String(Number(order.totalAmount || 0).toFixed(2)),
+        seller_add: ctx.warehouse.address,
+        seller_name: String(ctx.storeSettings?.storeName || ctx.warehouse.name).trim(),
+        seller_inv: rvpOrderKey,
+        quantity: String(ctx.totalQty),
+        shipment_width: String(breadth),
+        shipment_height: String(height),
+        shipment_length: String(length),
+        weight: String(weight),
+        shipping_mode: shippingMode,
+        address_type: 'home',
+      };
+
+      if (waybillToUse) {
+        rvpShipmentEntry.waybill = waybillToUse;
+      }
+      if (order.customerEmail) {
+        rvpShipmentEntry.email = String(order.customerEmail).trim();
+      }
+
+      const manifestPayload = {
+        shipments: [rvpShipmentEntry],
+        pickup_location: {
+          name: ctx.warehouse.name,
+          add: ctx.warehouse.address,
+          city: ctx.warehouse.city,
+          pin_code: ctx.warehouse.pincode,
+          country: ctx.warehouse.country || 'India',
+          phone: ctx.warehousePhone,
+        },
+      };
+
+      const manifestResult = await this.delhiveryService.createShipment(manifestPayload);
+
+      let finalAwb = manifestResult.waybill || waybillToUse;
+      if (!finalAwb) {
+        try {
+          const trackFallback = await this.delhiveryService.trackShipment({
+            orderId: rvpOrderKey,
+          });
+          if (trackFallback.found && trackFallback.awbNumber) {
+            finalAwb = trackFallback.awbNumber;
+          }
+        } catch (_) {}
+      }
+
+      if (!finalAwb) {
+        throw new BadGatewayException(
+          `Delhivery accepted Reverse Pickup ${rvpOrderKey} (Upload WBN: ${manifestResult.uploadWbn || 'N/A'}) without returning an AWB.`,
+        );
+      }
+
+      await this.assertAwbUniqueForOrder(finalAwb, order.id);
+
+      const now = new Date();
+      const initialEvent: TrackingEventItem = {
+        status: 'Reverse Pickup Scheduled',
+        statusCode: 'RVP',
+        statusType: 'PP',
+        location: ctx.deliveryCity,
+        instructions: `${reverseType} pickup scheduled from customer (${reverseReason})`,
+        timestamp: now.toISOString(),
+      };
+
+      const updatedShipment = await this.shipmentModel
+        .findOneAndUpdate(
+          { orderId: rvpOrderKey },
+          {
+            $set: {
+              shipmentType: 'REVERSE',
+              parentOrderId: order.id,
+              provider: 'DELHIVERY',
+              environment: this.delhiveryService.getEnvironment(),
+              awbNumber: finalAwb,
+              shipmentId: manifestResult.uploadWbn || rvpOrderKey,
+              idempotencyKey: dto.idempotencyKey || '',
+              status: DeliveryStatus.PICKUP_SCHEDULED,
+              pickupLocation: ctx.warehouse.name,
+              paymentMode: 'Pickup',
+              codAmount: 0,
+              shippingMode,
+              packageWeight: weight,
+              packageLength: length,
+              packageBreadth: breadth,
+              packageHeight: height,
+              manifestResponse: manifestResult.raw,
+              trackingEvents: [initialEvent],
+              shipmentCreatedAt: now,
+              lastTrackingUpdate: now,
+              lastApiAction: 'createReversePickup',
+              lastApiError: '',
+            },
+          },
+          { new: true },
+        )
+        .exec();
+
+      order.reverseDeliveryProvider = 'DELHIVERY';
+      order.reverseDeliveryStatus = DeliveryStatus.PICKUP_SCHEDULED;
+      order.reverseAwbNumber = finalAwb;
+      order.reverseShipmentId = manifestResult.uploadWbn || rvpOrderKey;
+      order.reverseType = reverseType;
+      order.reverseReason = reverseReason;
+      order.reverseCreatedAt = now;
+      order.lastReverseTrackingUpdate = now;
+      order.reverseTrackingEvents = this.mergeTrackingEvents(
+        order.reverseTrackingEvents || [],
+        [initialEvent],
+      );
+
+      if (order.orderStatus === OrderStatus.DELIVERED) {
+        order.orderStatus = OrderStatus.RETURN_REQUESTED;
+      }
+
+      if (!Array.isArray(order.timeline)) {
+        order.timeline = [];
+      }
+      order.timeline = [
+        ...order.timeline.filter(
+          (t) => String(t.status || '').toLowerCase() !== 'return pickup',
+        ),
+        {
+          status: 'Return Pickup',
+          date: now.toLocaleString(),
+          completed: true,
+          note: `Delhivery RVP AWB ${finalAwb} scheduled (${reverseType})`,
+        },
+      ];
+
+      const savedOrder = await order.save();
+      const syncedReturn = await this.syncLinkedReturnRequest(savedOrder, {
+        returnId: dto.returnId,
+        status: ReturnStatus.PICKUP_SCHEDULED,
+        reverseAwbNumber: finalAwb,
+        reverseDeliveryStatus: DeliveryStatus.PICKUP_SCHEDULED,
+        type: reverseType,
+        reason: reverseReason,
+        createIfMissing: true,
+      });
+
+      this.logger.log(
+        `Delhivery RVP created for Order #${order.id} | AWB=${finalAwb} | type=${reverseType}`,
+      );
+
+      return {
+        idempotentReplay: false,
+        alreadyExists: false,
+        message: `Reverse Pickup (${reverseType}) scheduled via Delhivery! RVP AWB: ${finalAwb}`,
+        awbNumber: finalAwb,
+        order: savedOrder,
+        shipment: updatedShipment,
+        returnRequest: syncedReturn,
+      };
+    } catch (err: any) {
+      await this.shipmentModel
+        .findOneAndUpdate(
+          { orderId: rvpOrderKey },
+          { $set: { lastApiError: String(err?.message || 'Reverse pickup creation failed') } },
+        )
+        .exec()
+        .catch(() => {});
+      throw err;
+    } finally {
+      await this.shipmentModel
+        .findOneAndUpdate(
+          { orderId: rvpOrderKey },
+          { $set: { isCreatingLock: false } },
+        )
+        .exec()
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * Sync live Delhivery tracking status for a Reverse Pickup (RVP) shipment.
+   */
+  async syncReverseTracking(orderId: string, forceRefresh = true) {
+    const order = await this.findOrderOrThrow(orderId);
+    const reverseAwb = String(order.reverseAwbNumber || '').trim();
+    if (!reverseAwb || order.reverseDeliveryProvider !== 'DELHIVERY') {
+      throw new BadRequestException(
+        `Order #${order.id} does not have an active Delhivery Reverse Pickup AWB.`,
+      );
+    }
+
+    const nowMs = Date.now();
+    const lastUpdatedMs = order.lastReverseTrackingUpdate
+      ? new Date(order.lastReverseTrackingUpdate).getTime()
+      : 0;
+    const ageMs = lastUpdatedMs ? nowMs - lastUpdatedMs : Number.MAX_SAFE_INTEGER;
+
+    if (!forceRefresh && lastUpdatedMs && ageMs < TRACKING_CACHE_WINDOW_MS) {
+      return {
+        orderId: order.id,
+        reverseAwbNumber: order.reverseAwbNumber,
+        reverseDeliveryStatus: order.reverseDeliveryStatus,
+        orderStatus: order.orderStatus,
+        reverseTrackingEvents: order.reverseTrackingEvents || [],
+        order,
+        fromCache: true,
+      };
+    }
+
+    const rvpOrderKey = `RVP-${order.id}`;
+    const reverseShipment = await this.shipmentModel
+      .findOne({ orderId: rvpOrderKey })
+      .exec();
+
+    const tracked = await this.delhiveryService.trackShipment({
+      waybill: reverseAwb,
+      orderId: rvpOrderKey,
+    });
+
+    if (!tracked.found) {
+      order.lastReverseTrackingUpdate = new Date();
+      const savedOrder = await order.save();
+      return {
+        orderId: savedOrder.id,
+        reverseAwbNumber: savedOrder.reverseAwbNumber,
+        reverseDeliveryStatus: savedOrder.reverseDeliveryStatus,
+        orderStatus: savedOrder.orderStatus,
+        reverseTrackingEvents: savedOrder.reverseTrackingEvents || [],
+        order: savedOrder,
+        fromCache: false,
+        message: 'Awaiting first reverse pickup scan update from Delhivery.',
+      };
+    }
+
+    const synced = await this.applyReverseTrackingUpdateToOrder(
+      order,
+      reverseShipment,
+      {
+        awbNumber: tracked.awbNumber || reverseAwb,
+        currentStatus: tracked.status,
+        scans: tracked.scans || [],
+        pickUpDate: tracked.pickUpDate,
+        deliveryDate: tracked.deliveryDate,
+        source: 'polling',
+      },
+    );
+
+    return {
+      orderId: synced.order.id,
+      reverseAwbNumber: synced.order.reverseAwbNumber,
+      reverseDeliveryStatus: synced.order.reverseDeliveryStatus,
+      orderStatus: synced.order.orderStatus,
+      reverseTrackingEvents: synced.order.reverseTrackingEvents || [],
+      order: synced.order,
+      returnRequest: synced.returnRequest,
+      fromCache: false,
+    };
+  }
+
+  /**
+   * Background / Admin batch sync for all active non-terminal Forward & Reverse Delhivery shipments.
+   * Safe fallback alongside webhooks so dashboard always stays updated.
+   */
+  async syncAllActiveShipments(options: { force?: boolean; limit?: number } = {}) {
+    const force = Boolean(options.force);
+    const limit = Math.max(1, Math.min(200, Number(options.limit) || 50));
+    const startedAt = new Date().toISOString();
+
+    const activeStatuses = [
+      DeliveryStatus.SHIPMENT_CREATED,
+      DeliveryStatus.MANIFESTED,
+      DeliveryStatus.PICKUP_SCHEDULED,
+      DeliveryStatus.PICKED_UP,
+      DeliveryStatus.IN_TRANSIT,
+      DeliveryStatus.OUT_FOR_DELIVERY,
+      DeliveryStatus.DELIVERY_FAILED,
+      DeliveryStatus.EXCEPTION,
+    ];
+
+    const [activeForwardOrders, activeReverseOrders] = await Promise.all([
+      this.orderModel
+        .find({
+          deliveryProvider: 'DELHIVERY',
+          awbNumber: { $nin: ['', null], $exists: true },
+          deliveryStatus: { $in: activeStatuses },
+        })
+        .sort({ lastTrackingUpdate: 1 })
+        .limit(limit)
+        .exec(),
+      this.orderModel
+        .find({
+          reverseDeliveryProvider: 'DELHIVERY',
+          reverseAwbNumber: { $nin: ['', null], $exists: true },
+          reverseDeliveryStatus: { $in: activeStatuses },
+        })
+        .sort({ lastReverseTrackingUpdate: 1 })
+        .limit(limit)
+        .exec(),
+    ]);
+
+    let forwardUpdated = 0;
+    let reverseUpdated = 0;
+    const failures: Array<{ orderId: string; type: 'FORWARD' | 'REVERSE'; error: string }> = [];
+
+    for (const order of activeForwardOrders) {
+      try {
+        const res = await this.getTracking(order.id, force);
+        if (!res.fromCache) {
+          forwardUpdated += 1;
+        }
+      } catch (err: any) {
+        const msg = String(err?.message || 'Forward sync failed');
+        this.logger.warn(`Auto-sync forward failed for Order #${order.id}: ${msg}`);
+        failures.push({ orderId: order.id, type: 'FORWARD', error: msg });
+      }
+    }
+
+    for (const order of activeReverseOrders) {
+      try {
+        const res = await this.syncReverseTracking(order.id, force);
+        if (!res.fromCache) {
+          reverseUpdated += 1;
+        }
+      } catch (err: any) {
+        const msg = String(err?.message || 'Reverse sync failed');
+        this.logger.warn(`Auto-sync reverse failed for Order #${order.id}: ${msg}`);
+        failures.push({ orderId: order.id, type: 'REVERSE', error: msg });
+      }
+    }
+
+    return {
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      forwardChecked: activeForwardOrders.length,
+      forwardUpdated,
+      reverseChecked: activeReverseOrders.length,
+      reverseUpdated,
+      failures,
+    };
+  }
+
+  /**
+   * Cancel an active Delhivery Reverse Pickup (RVP) before pickup/delivery.
+   */
+  async cancelReversePickup(orderId: string, reason = 'Cancelled from Admin Dashboard') {
+    const order = await this.findOrderOrThrow(orderId);
+    const reverseAwb = String(order.reverseAwbNumber || '').trim();
+    if (!reverseAwb || order.reverseDeliveryProvider !== 'DELHIVERY') {
+      throw new BadRequestException(
+        `Order #${order.id} does not have an active Delhivery Reverse Pickup to cancel.`,
+      );
+    }
+
+    const rvpOrderKey = `RVP-${order.id}`;
+    if (order.reverseDeliveryStatus === DeliveryStatus.CANCELLED) {
+      const existingShipment = await this.shipmentModel
+        .findOne({ orderId: rvpOrderKey })
+        .exec();
+      return {
+        alreadyCancelled: true,
+        awbNumber: reverseAwb,
+        remark: `Reverse pickup (AWB ${reverseAwb}) is already cancelled.`,
+        order,
+        shipment: existingShipment,
+      };
+    }
+
+    if (order.reverseDeliveryStatus === DeliveryStatus.DELIVERED) {
+      throw new BadRequestException(
+        `Reverse pickup (AWB ${reverseAwb}) is already DELIVERED to warehouse and cannot be cancelled.`,
+      );
+    }
+
+    let delhiveryRes: Awaited<ReturnType<DelhiveryService['cancelShipment']>>;
+    try {
+      delhiveryRes = await this.delhiveryService.cancelShipment(reverseAwb);
+    } catch (err: any) {
+      await this.shipmentModel
+        .findOneAndUpdate(
+          { orderId: rvpOrderKey },
+          {
+            $set: {
+              lastApiAction: 'cancelReversePickup',
+              lastApiError: String(err?.message || 'Reverse pickup cancellation failed').slice(0, 500),
+            },
+          },
+        )
+        .exec()
+        .catch(() => null);
+      throw err;
+    }
+
+    const now = new Date();
+    const cancelNote = delhiveryRes.remark || reason;
+    const mergedEvents = this.mergeTrackingEvents(order.reverseTrackingEvents || [], [
+      {
+        status: 'Reverse Pickup Cancelled',
+        statusCode: 'CN',
+        statusType: 'CN',
+        location: 'Admin Dashboard',
+        instructions: cancelNote,
+        timestamp: now.toISOString(),
+      },
+    ]);
+
+    order.reverseDeliveryStatus = DeliveryStatus.CANCELLED;
+    order.reverseTrackingEvents = mergedEvents as any;
+    order.lastReverseTrackingUpdate = now;
+
+    const savedOrder = await order.save();
+    const savedShipment = await this.shipmentModel
+      .findOneAndUpdate(
+        { orderId: rvpOrderKey },
+        {
+          $set: {
+            status: DeliveryStatus.CANCELLED,
+            trackingEvents: mergedEvents,
+            lastTrackingUpdate: now,
+            lastApiAction: 'cancelReversePickup',
+            lastApiError: '',
+          },
+        },
+        { new: true },
+      )
+      .exec();
+
+    const returnRequest = await this.syncLinkedReturnRequest(savedOrder, {
+      reverseAwbNumber: reverseAwb,
+      reverseDeliveryStatus: DeliveryStatus.CANCELLED,
+      status: ReturnStatus.CANCELLED,
+    });
+
+    return {
+      alreadyCancelled: delhiveryRes.alreadyCancelled,
+      awbNumber: reverseAwb,
+      remark: delhiveryRes.remark,
+      order: savedOrder,
+      shipment: savedShipment,
+      returnRequest,
     };
   }
 
@@ -723,6 +1399,11 @@ export class DeliveryService {
       .exec();
 
     if (asPdf) {
+      if (!result.buffer || result.buffer.length === 0) {
+        throw new BadRequestException(
+          `Delhivery PDF shipping label is unavailable for Order #${order.id} (AWB ${order.awbNumber}).`,
+        );
+      }
       return {
         format: 'pdf' as const,
         filename: `Delhivery-Label-${order.id}-${order.awbNumber}.pdf`,
@@ -951,10 +1632,12 @@ export class DeliveryService {
       deliveryProvider: synced.order.deliveryProvider,
       deliveryStatus: synced.order.deliveryStatus,
       orderStatus: synced.order.orderStatus,
+      pickupRequestStatus: synced.order.pickupRequestStatus || '',
       pickupScheduledDate: synced.order.pickupScheduledDate || '',
       trackingEvents: synced.order.trackingEvents || [],
       lastTrackingUpdate: synced.order.lastTrackingUpdate,
       deliveredAt: synced.order.deliveredAt || null,
+      order: synced.order,
       rawStatus: tracked.status,
       fromCache: false,
       cooldownActive: false,
@@ -988,11 +1671,14 @@ export class DeliveryService {
     }
 
     let order: OrderDocument | null = null;
+    const cleanRefNo = refNo.replace(/^RVP-/i, '');
     if (awb) {
-      order = await this.orderModel.findOne({ awbNumber: awb }).exec();
+      order = await this.orderModel
+        .findOne({ $or: [{ awbNumber: awb }, { reverseAwbNumber: awb }] })
+        .exec();
     }
-    if (!order && refNo) {
-      order = await this.orderModel.findOne({ id: refNo }).exec();
+    if (!order && cleanRefNo) {
+      order = await this.orderModel.findOne({ id: cleanRefNo }).exec();
     }
 
     if (!order) {
@@ -1005,9 +1691,10 @@ export class DeliveryService {
       };
     }
 
-    const shipmentDoc = await this.shipmentModel
-      .findOne({ orderId: order.id })
-      .exec();
+    const isReverse = Boolean(
+      (awb && order.reverseAwbNumber && order.reverseAwbNumber === awb) ||
+        /^RVP-/i.test(refNo),
+    );
 
     const statusObj = shipmentNode.Status || {};
     const statusEvent = {
@@ -1021,6 +1708,37 @@ export class DeliveryService {
       ).trim(),
     };
 
+    if (isReverse) {
+      const reverseShipmentDoc = await this.shipmentModel
+        .findOne({ orderId: `RVP-${order.id}` })
+        .exec();
+      const synced = await this.applyReverseTrackingUpdateToOrder(
+        order,
+        reverseShipmentDoc,
+        {
+          awbNumber: awb || order.reverseAwbNumber,
+          currentStatus: statusEvent,
+          scans: statusEvent.status ? [statusEvent] : [],
+          pickUpDate: shipmentNode.PickUpDate || null,
+          deliveryDate: shipmentNode.DeliveryDate || null,
+          source: 'webhook',
+        },
+      );
+
+      return {
+        processed: true,
+        isReverse: true,
+        orderId: synced.order.id,
+        awbNumber: synced.order.reverseAwbNumber,
+        deliveryStatus: synced.order.reverseDeliveryStatus,
+        orderStatus: synced.order.orderStatus,
+      };
+    }
+
+    const shipmentDoc = await this.shipmentModel
+      .findOne({ orderId: order.id })
+      .exec();
+
     const synced = await this.applyTrackingUpdateToOrder(order, shipmentDoc, {
       awbNumber: awb || order.awbNumber,
       currentStatus: statusEvent,
@@ -1032,6 +1750,7 @@ export class DeliveryService {
 
     return {
       processed: true,
+      isReverse: false,
       orderId: synced.order.id,
       awbNumber: synced.order.awbNumber,
       deliveryStatus: synced.order.deliveryStatus,
@@ -1048,16 +1767,29 @@ export class DeliveryService {
     statusType = '',
     statusCode = '',
     hasPickUpDate = false,
+    isReverse = false,
+    instructions = '',
   ): DeliveryStatus {
     const rawText = String(statusText || '').toLowerCase();
+    const rawInstructions = String(instructions || '').toLowerCase();
     const rawType = String(statusType || '').toUpperCase().trim();
     const rawCode = String(statusCode || '').toUpperCase().trim();
+
+    if (isReverse && (/\bdto\b|delivered\s*to\s*origin|\bdelivered\b/i.test(rawText) || rawType === 'DL')) {
+      return DeliveryStatus.DELIVERED;
+    }
 
     if (rawType === 'RT' || /\brto\b|return\s*to\s*origin|returned\s*to\s*origin/i.test(rawText)) {
       return DeliveryStatus.RTO;
     }
 
-    if (rawType === 'CN' || /\bcancel/i.test(rawText)) {
+    if (
+      rawType === 'CN' ||
+      rawCode === 'DTUP-210' ||
+      rawCode === 'X-PNP' ||
+      /\bcancel/i.test(rawText) ||
+      /\bcancel|shipment\s*not\s*received\s*from\s*client/i.test(rawInstructions)
+    ) {
       return DeliveryStatus.CANCELLED;
     }
 
@@ -1114,6 +1846,120 @@ export class DeliveryService {
     return DeliveryStatus.MANIFESTED;
   }
 
+  /**
+   * Cancel an active Delhivery shipment from Tohay Admin Dashboard
+   * via POST /api/p/edit { waybill, cancellation: 'true' }.
+   */
+  async cancelShipment(orderId: string, reason = 'Cancelled from Admin Dashboard') {
+    const order = await this.findOrderOrThrow(orderId);
+    const awbNumber = String(order.awbNumber || '').trim();
+
+    if (!awbNumber || order.deliveryProvider !== 'DELHIVERY') {
+      throw new BadRequestException(
+        `Order #${order.id} does not have an active Delhivery shipment to cancel.`,
+      );
+    }
+
+    if (order.deliveryStatus === DeliveryStatus.CANCELLED) {
+      let savedOrder = order;
+      if (order.orderStatus !== OrderStatus.CANCELLED) {
+        order.orderStatus = OrderStatus.CANCELLED;
+        savedOrder = await order.save();
+      }
+      const existingShipment = await this.shipmentModel
+        .findOne({ orderId: order.id })
+        .exec();
+      return {
+        alreadyCancelled: true,
+        awbNumber,
+        remark: `Delhivery shipment (AWB ${awbNumber}) is already cancelled.`,
+        order: savedOrder,
+        shipment: existingShipment,
+      };
+    }
+
+    if (order.deliveryStatus === DeliveryStatus.DELIVERED) {
+      throw new BadRequestException(
+        `Order #${order.id} (AWB ${awbNumber}) is already DELIVERED and cannot be cancelled.`,
+      );
+    }
+
+    let delhiveryRes: Awaited<ReturnType<DelhiveryService['cancelShipment']>>;
+    try {
+      delhiveryRes = await this.delhiveryService.cancelShipment(awbNumber);
+    } catch (err: any) {
+      await this.shipmentModel
+        .findOneAndUpdate(
+          { orderId: order.id },
+          {
+            $set: {
+              lastApiAction: 'cancelShipment',
+              lastApiError: String(err?.message || 'Delhivery cancellation failed').slice(0, 500),
+            },
+          },
+        )
+        .exec()
+        .catch(() => null);
+      throw err;
+    }
+
+    const now = new Date();
+    const cancelNote = delhiveryRes.remark || reason;
+
+    const mergedEvents = this.mergeTrackingEvents(order.trackingEvents || [], [
+      {
+        status: 'Cancelled',
+        statusCode: 'CN',
+        statusType: 'CN',
+        location: 'Admin Dashboard',
+        instructions: cancelNote,
+        timestamp: now.toISOString(),
+      },
+    ]);
+
+    order.deliveryStatus = DeliveryStatus.CANCELLED;
+    order.orderStatus = OrderStatus.CANCELLED;
+    if (order.pickupRequestStatus && order.pickupRequestStatus !== 'CANCELLED') {
+      order.pickupRequestStatus = 'CANCELLED';
+    }
+    order.trackingEvents = mergedEvents as any;
+    order.lastTrackingUpdate = now;
+    this.markOrderTimelineCancelled(order, now, cancelNote);
+
+    const savedOrder = await order.save();
+
+    const savedShipment = await this.shipmentModel
+      .findOneAndUpdate(
+        { orderId: order.id },
+        {
+          $set: {
+            provider: 'DELHIVERY',
+            awbNumber,
+            status: DeliveryStatus.CANCELLED,
+            trackingEvents: mergedEvents,
+            lastTrackingUpdate: now,
+            lastApiAction: 'cancelShipment',
+            lastApiError: '',
+            ...(order.pickupRequestStatus ? { pickupRequestStatus: 'CANCELLED' } : {}),
+          },
+          $setOnInsert: {
+            orderId: order.id,
+            environment: this.delhiveryService.getEnvironment(),
+          },
+        },
+        { upsert: true, new: true },
+      )
+      .exec();
+
+    return {
+      alreadyCancelled: delhiveryRes.alreadyCancelled,
+      awbNumber,
+      remark: delhiveryRes.remark,
+      order: savedOrder,
+      shipment: savedShipment,
+    };
+  }
+
   private async applyTrackingUpdateToOrder(
     order: OrderDocument,
     shipmentDoc: DeliveryShipmentDocument | null,
@@ -1140,6 +1986,8 @@ export class DeliveryService {
           current.statusType,
           current.statusCode,
           Boolean(update.pickUpDate),
+          false,
+          current.instructions,
         )
       : order.deliveryStatus || DeliveryStatus.MANIFESTED;
 
@@ -1172,7 +2020,11 @@ export class DeliveryService {
     ]);
 
     if (!closedStatuses.has(order.orderStatus)) {
-      if (mappedStatus === DeliveryStatus.DELIVERED) {
+      if (mappedStatus === DeliveryStatus.CANCELLED) {
+        if (order.orderStatus !== OrderStatus.DELIVERED) {
+          order.orderStatus = OrderStatus.CANCELLED;
+        }
+      } else if (mappedStatus === DeliveryStatus.DELIVERED) {
         order.orderStatus = OrderStatus.DELIVERED;
       } else if (
         mappedStatus === DeliveryStatus.OUT_FOR_DELIVERY &&
@@ -1187,6 +2039,17 @@ export class DeliveryService {
       ) {
         order.orderStatus = OrderStatus.SHIPPED;
       }
+    }
+
+    if (mappedStatus === DeliveryStatus.CANCELLED) {
+      if (order.pickupRequestStatus && order.pickupRequestStatus !== 'CANCELLED') {
+        order.pickupRequestStatus = 'CANCELLED';
+      }
+      this.markOrderTimelineCancelled(
+        order,
+        now,
+        `Delhivery AWB ${order.awbNumber} cancelled${current?.instructions ? ` (${current.instructions})` : ''}`,
+      );
     }
 
     if (Array.isArray(order.timeline)) {
@@ -1239,6 +2102,9 @@ export class DeliveryService {
             lastTrackingUpdate: now,
             lastApiAction: `tracking:${update.source}`,
             lastApiError: '',
+            ...(mappedStatus === DeliveryStatus.CANCELLED && order.pickupRequestStatus
+              ? { pickupRequestStatus: 'CANCELLED' }
+              : {}),
             ...(mappedStatus === DeliveryStatus.DELIVERED && order.deliveredAt
               ? { deliveredAt: order.deliveredAt }
               : {}),
@@ -1253,6 +2119,216 @@ export class DeliveryService {
       .exec();
 
     return { order: savedOrder, shipment: savedShipment || shipmentDoc };
+  }
+
+  private async applyReverseTrackingUpdateToOrder(
+    order: OrderDocument,
+    reverseShipmentDoc: DeliveryShipmentDocument | null,
+    update: {
+      awbNumber: string;
+      currentStatus: {
+        status: string;
+        statusType?: string;
+        statusCode?: string;
+        location?: string;
+        instructions?: string;
+        timestamp?: string;
+      } | null;
+      scans: TrackingEventItem[];
+      pickUpDate?: string | null;
+      deliveryDate?: string | null;
+      source: 'polling' | 'webhook';
+    },
+  ) {
+    const current = update.currentStatus;
+    const mappedStatus = current
+      ? this.mapDelhiveryStatusToDeliveryStatus(
+          current.status,
+          current.statusType,
+          current.statusCode,
+          Boolean(update.pickUpDate),
+          true,
+          current.instructions,
+        )
+      : order.reverseDeliveryStatus || DeliveryStatus.PICKUP_SCHEDULED;
+
+    const mergedEvents = this.mergeTrackingEvents(
+      order.reverseTrackingEvents || [],
+      update.scans || [],
+    );
+
+    const now = new Date();
+    order.reverseDeliveryProvider = 'DELHIVERY';
+    if (update.awbNumber && !order.reverseAwbNumber) {
+      order.reverseAwbNumber = update.awbNumber;
+    }
+    order.reverseDeliveryStatus = mappedStatus;
+    order.reverseTrackingEvents = mergedEvents as any;
+    order.lastReverseTrackingUpdate = now;
+
+    if (mappedStatus === DeliveryStatus.DELIVERED) {
+      if (!order.reverseDeliveredAt) {
+        const parsedDate = update.deliveryDate || current?.timestamp;
+        order.reverseDeliveredAt = parsedDate ? new Date(parsedDate) : now;
+      }
+      if (
+        order.orderStatus === OrderStatus.DELIVERED ||
+        order.orderStatus === OrderStatus.RETURN_REQUESTED
+      ) {
+        order.orderStatus = OrderStatus.RETURNED;
+      }
+    }
+
+    const savedOrder = await order.save();
+    const rvpOrderKey = `RVP-${order.id}`;
+    const savedShipment = await this.shipmentModel
+      .findOneAndUpdate(
+        { orderId: rvpOrderKey },
+        {
+          $set: {
+            shipmentType: 'REVERSE',
+            parentOrderId: order.id,
+            provider: 'DELHIVERY',
+            awbNumber: savedOrder.reverseAwbNumber,
+            status: mappedStatus,
+            trackingEvents: mergedEvents,
+            lastTrackingUpdate: now,
+            lastApiAction: `reverseTracking:${update.source}`,
+            lastApiError: '',
+            ...(mappedStatus === DeliveryStatus.DELIVERED && savedOrder.reverseDeliveredAt
+              ? { deliveredAt: savedOrder.reverseDeliveredAt }
+              : {}),
+          },
+          $setOnInsert: {
+            orderId: rvpOrderKey,
+            environment: this.delhiveryService.getEnvironment(),
+          },
+        },
+        { upsert: true, new: true },
+      )
+      .exec();
+
+    const linkedReturnStatus =
+      mappedStatus === DeliveryStatus.DELIVERED
+        ? ReturnStatus.RECEIVED
+        : mappedStatus === DeliveryStatus.CANCELLED
+          ? ReturnStatus.CANCELLED
+          : undefined;
+
+    const returnRequest = await this.syncLinkedReturnRequest(savedOrder, {
+      reverseAwbNumber: savedOrder.reverseAwbNumber,
+      reverseDeliveryStatus: mappedStatus,
+      ...(linkedReturnStatus ? { status: linkedReturnStatus } : {}),
+    });
+
+    return {
+      order: savedOrder,
+      shipment: savedShipment || reverseShipmentDoc,
+      returnRequest,
+    };
+  }
+
+  private async syncLinkedReturnRequest(
+    order: OrderDocument,
+    updates: {
+      returnId?: string;
+      status?: ReturnStatus;
+      reverseAwbNumber?: string;
+      reverseDeliveryStatus?: string;
+      type?: string;
+      reason?: string;
+      createIfMissing?: boolean;
+    },
+  ) {
+    if (!this.returnModel) return null;
+
+    let ret: ReturnRequestDocument | null = null;
+    if (updates.returnId) {
+      ret = await this.returnModel.findOne({ id: updates.returnId }).exec();
+    }
+    if (!ret) {
+      ret = await this.returnModel
+        .findOne({
+          orderId: order.id,
+          status: {
+            $nin: [ReturnStatus.REJECTED, ReturnStatus.CANCELLED, ReturnStatus.REFUNDED],
+          },
+        })
+        .sort({ createdAt: -1 })
+        .exec();
+    }
+
+    if (ret) {
+      if (updates.reverseAwbNumber) ret.reverseAwbNumber = updates.reverseAwbNumber;
+      if (updates.reverseDeliveryStatus) ret.reverseDeliveryStatus = updates.reverseDeliveryStatus;
+      if (updates.type) ret.type = updates.type;
+      if (updates.status && ret.status !== ReturnStatus.REFUNDED) {
+        ret.status = updates.status;
+      }
+      return await ret.save();
+    }
+
+    if (!updates.createIfMissing) return null;
+
+    const productSummary =
+      (order.items || [])
+        .map((item) => `${item.name}${item.size ? ` (${item.size})` : ''} x${item.qty}`)
+        .join(', ') || `Order #${order.id}`;
+
+    const newReturn = new this.returnModel({
+      id: `RET-${Date.now().toString().slice(-5)}`,
+      orderId: order.id,
+      user: (order.user as any) || undefined,
+      customerName: order.customerName,
+      customerEmail: order.customerEmail,
+      productName: productSummary.slice(0, 120),
+      refundAmount: Number(order.totalAmount || 0),
+      type: updates.type || 'RETURN',
+      reason: updates.reason || 'Reverse pickup initiated from Admin Dashboard',
+      status: updates.status || ReturnStatus.PICKUP_SCHEDULED,
+      reverseAwbNumber: updates.reverseAwbNumber || '',
+      reverseDeliveryStatus: updates.reverseDeliveryStatus || '',
+    });
+
+    return await newReturn.save();
+  }
+
+  evaluateReverseEligibility(order: OrderDocument): {
+    eligible: boolean;
+    reasons: string[];
+  } {
+    const reasons: string[] = [];
+    const normalizedOrderStatus = String(order.orderStatus || '').toUpperCase().trim();
+    const normalizedDeliveryStatus = String(order.deliveryStatus || '').toUpperCase().trim();
+
+    const allowedOrderStatuses = ['DELIVERED', 'RETURN_REQUESTED', 'RETURNED'];
+    const isDelivered =
+      allowedOrderStatuses.includes(normalizedOrderStatus) ||
+      normalizedDeliveryStatus === DeliveryStatus.DELIVERED;
+
+    if (!isDelivered) {
+      reasons.push(
+        `Order #${order.id} has status ${order.orderStatus}. Reverse pickup can only be created after delivery.`,
+      );
+    }
+
+    if (
+      normalizedOrderStatus === OrderStatus.CANCELLED ||
+      normalizedOrderStatus === OrderStatus.REFUNDED
+    ) {
+      reasons.push(
+        `Order #${order.id} is ${order.orderStatus} and cannot schedule a reverse pickup.`,
+      );
+    }
+
+    if (!order.shippingAddress?.pincode) {
+      reasons.push(`Order #${order.id} is missing customer pickup pincode.`);
+    }
+
+    return {
+      eligible: reasons.length === 0,
+      reasons,
+    };
   }
 
   evaluateOrderEligibility(order: OrderDocument): {
@@ -1328,6 +2404,36 @@ export class DeliveryService {
       paymentMode: 'Pre-paid',
       codAmount: 0,
     };
+  }
+
+  private markOrderTimelineCancelled(order: OrderDocument, now: Date, cancelNote: string) {
+    const timeline = Array.isArray(order.timeline) ? [...order.timeline] : [];
+    const hasCancelledEntry = timeline.some(
+      (item) => String(item.status || '').toLowerCase() === 'cancelled',
+    );
+    if (hasCancelledEntry) {
+      order.timeline = timeline.map((item) =>
+        String(item.status || '').toLowerCase() === 'cancelled'
+          ? {
+              ...item,
+              completed: true,
+              date: now.toLocaleString(),
+              note: cancelNote || item.note,
+            }
+          : item,
+      );
+      return;
+    }
+
+    order.timeline = [
+      ...timeline,
+      {
+        status: 'Cancelled',
+        date: now.toLocaleString(),
+        completed: true,
+        note: cancelNote,
+      },
+    ];
   }
 
   private mergeTrackingEvents(

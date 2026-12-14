@@ -72,3 +72,63 @@ export class PickupRequestDto {
   @Min(1)
   expectedPackageCount?: number;
 }
+
+export class CreateReversePickupDto {
+  @ApiProperty({ example: 'TK10482', description: 'Existing MongoDB Order ID' })
+  @IsString()
+  @IsNotEmpty()
+  orderId: string;
+
+  @ApiProperty({ required: false, description: 'Optional ReturnRequest ID (e.g. RET-101)' })
+  @IsOptional()
+  @IsString()
+  returnId?: string;
+
+  @ApiProperty({ example: 'RETURN', required: false, enum: ['RETURN', 'EXCHANGE'] })
+  @IsOptional()
+  @IsIn(['RETURN', 'EXCHANGE'])
+  type?: 'RETURN' | 'EXCHANGE';
+
+  @ApiProperty({ example: 'Size exchange requested by customer', required: false })
+  @IsOptional()
+  @IsString()
+  reason?: string;
+
+  @ApiProperty({ example: 500, required: false })
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  packageWeight?: number;
+
+  @ApiProperty({ example: 28, required: false })
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  packageLength?: number;
+
+  @ApiProperty({ example: 22, required: false })
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  packageBreadth?: number;
+
+  @ApiProperty({ example: 3, required: false })
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  packageHeight?: number;
+
+  @ApiProperty({ example: 'Express', required: false, enum: ['Express', 'Surface'] })
+  @IsOptional()
+  @IsIn(['Express', 'Surface'])
+  shippingMode?: 'Express' | 'Surface';
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  @IsString()
+  idempotencyKey?: string;
+
+  @ApiProperty({ required: false })
+  @IsOptional()
+  prefetchWaybill?: boolean;
+}

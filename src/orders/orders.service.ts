@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Order, OrderDocument } from './schemas/order.schema';
@@ -8,8 +8,9 @@ import { User, UserDocument } from '../users/schemas/user.schema';
 import { InventoryAdjustment, InventoryAdjustmentDocument } from '../inventory/schemas/inventory-adjustment.schema';
 import { StoreSettings, StoreSettingsDocument } from '../settings/schemas/settings.schema';
 import { CreateOrderDto } from './dto/create-order.dto';
-import { OrderStatus, PaymentStatus, StockAdjustmentType } from '../common/enums';
+import { DeliveryStatus, OrderStatus, PaymentStatus, StockAdjustmentType } from '../common/enums';
 import { calculateDeliveryInclusivePricing } from '../common/utils/pricing.util';
+import { DeliveryService } from '../delivery/delivery.service';
 
 @Injectable()
 export class OrdersService {
@@ -20,6 +21,7 @@ export class OrdersService {
     @InjectModel(User.name) private userModel: Model<UserDocument>,
     @InjectModel(InventoryAdjustment.name) private inventoryModel: Model<InventoryAdjustmentDocument>,
     @InjectModel(StoreSettings.name) private settingsModel: Model<StoreSettingsDocument>,
+    @Optional() private readonly deliveryService?: DeliveryService,
   ) { }
 
   private normalizeSizeKey(size?: string): string {
@@ -402,17 +404,46 @@ export class OrdersService {
       throw new NotFoundException(`Order #${orderNumber} not found`);
     }
 
+    const rawPhone = String(order.customerPhone || '').replace(/\D/g, '');
+    const maskedPhone =
+      rawPhone.length >= 4 ? `******${rawPhone.slice(-4)}` : '';
+
     return {
+      id: order.id,
       orderNumber: order.id,
       customerName: order.customerName,
+      customerPhone: maskedPhone,
       status: order.orderStatus,
+      orderStatus: order.orderStatus,
       paymentStatus: order.paymentStatus,
+      paymentMethod: order.paymentMethod,
+      subtotal: order.subtotal,
+      discount: order.discount,
+      shipping: order.shipping,
+      tax: order.tax,
       total: order.totalAmount,
+      totalAmount: order.totalAmount,
+      couponCode: (order as any).couponCode || '',
+      gstin: order.gstin || '',
       itemsCount: order.itemsCount,
-      address: `${order.shippingAddress.flat}, ${order.shippingAddress.street}, ${order.shippingAddress.city}`,
+      address: `${order.shippingAddress?.flat || ''}, ${order.shippingAddress?.street || ''}, ${order.shippingAddress?.city || ''}`,
+      shippingAddress: {
+        flat: order.shippingAddress?.flat || '',
+        street: order.shippingAddress?.street || '',
+        city: order.shippingAddress?.city || '',
+        state: order.shippingAddress?.state || '',
+        pincode: order.shippingAddress?.pincode || '',
+        country: (order.shippingAddress as any)?.country || 'India',
+      },
+      deliveryProvider: order.deliveryProvider || '',
+      deliveryStatus: order.deliveryStatus || '',
+      awbNumber: order.awbNumber || '',
+      reverseAwbNumber: order.reverseAwbNumber || '',
+      reverseDeliveryStatus: order.reverseDeliveryStatus || '',
       courier: order.courier,
       timeline: order.timeline,
       items: order.items,
+      createdAt: (order as any).createdAt || null,
     };
   }
 
@@ -454,17 +485,45 @@ export class OrdersService {
     const order = await this.orderModel.findOne({ id: orderId }).exec();
     if (!order) throw new NotFoundException(`Order #${orderId} not found`);
 
+    const hasActiveDelhiveryAwb =
+      order.deliveryProvider === 'DELHIVERY' &&
+      Boolean(String(order.awbNumber || '').trim()) &&
+      order.deliveryStatus !== DeliveryStatus.NOT_SHIPPED &&
+      order.deliveryStatus !== DeliveryStatus.CANCELLED;
+
+    if (newStatus === OrderStatus.CANCELLED && hasActiveDelhiveryAwb && this.deliveryService) {
+      const cancelled = await this.deliveryService.cancelShipment(
+        order.id,
+        'Order cancelled from Admin Dashboard',
+      );
+      return cancelled.order;
+    }
+
     order.orderStatus = newStatus;
     if (newStatus === OrderStatus.DELIVERED) {
       order.paymentStatus = PaymentStatus.PAID;
     }
 
-    order.timeline = order.timeline.map((t) => {
-      if (t.status.toLowerCase() === newStatus.toLowerCase()) {
-        return { ...t, completed: true, date: new Date().toLocaleString() };
-      }
-      return t;
-    });
+    const timeline = Array.isArray(order.timeline) ? [...order.timeline] : [];
+    const hasMatch = timeline.some((t) => t.status.toLowerCase() === newStatus.toLowerCase());
+    if (hasMatch) {
+      order.timeline = timeline.map((t) => {
+        if (t.status.toLowerCase() === newStatus.toLowerCase()) {
+          return { ...t, completed: true, date: new Date().toLocaleString() };
+        }
+        return t;
+      });
+    } else if (newStatus === OrderStatus.CANCELLED) {
+      order.timeline = [
+        ...timeline,
+        {
+          status: 'Cancelled',
+          date: new Date().toLocaleString(),
+          completed: true,
+          note: 'Order cancelled by admin',
+        },
+      ];
+    }
 
     return await order.save();
   }

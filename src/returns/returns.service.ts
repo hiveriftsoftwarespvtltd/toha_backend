@@ -3,7 +3,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { ReturnRequest, ReturnRequestDocument } from './schemas/return.schema';
 import { Order, OrderDocument } from '../orders/schemas/order.schema';
-import { ReturnStatus } from '../common/enums';
+import { OrderStatus, PaymentStatus, ReturnStatus } from '../common/enums';
 
 @Injectable()
 export class ReturnsService {
@@ -36,13 +36,58 @@ export class ReturnsService {
     return await this.returnModel.find({ user: userId }).sort({ createdAt: -1 }).exec();
   }
 
-  async findAllAdminReturns() {
-    return await this.returnModel.find().sort({ createdAt: -1 }).exec();
+  async findAllAdminReturns(): Promise<any[]> {
+    const returns = await this.returnModel.find().sort({ createdAt: -1 }).lean().exec();
+    const orderIds = Array.from(new Set(returns.map((r) => r.orderId).filter(Boolean)));
+    const orders = orderIds.length
+      ? await this.orderModel
+          .find({ id: { $in: orderIds } })
+          .select('id orderStatus deliveryStatus awbNumber reverseAwbNumber reverseDeliveryStatus reverseType shippingAddress')
+          .lean()
+          .exec()
+      : [];
+
+    const orderMap = new Map(orders.map((o) => [o.id, o]));
+    return returns.map((r) => {
+      const ord = orderMap.get(r.orderId);
+      return {
+        ...r,
+        reverseAwbNumber: r.reverseAwbNumber || ord?.reverseAwbNumber || '',
+        reverseDeliveryStatus: r.reverseDeliveryStatus || ord?.reverseDeliveryStatus || 'NOT_SHIPPED',
+        orderStatus: ord?.orderStatus || '',
+        deliveryStatus: ord?.deliveryStatus || '',
+      };
+    });
   }
 
   async updateStatus(id: string, status: ReturnStatus, adminNotes?: string) {
     const ret = await this.returnModel.findOneAndUpdate({ id }, { status, adminNotes }, { new: true }).exec();
     if (!ret) throw new NotFoundException(`Return request #${id} not found`);
+
+    if (status === ReturnStatus.REFUNDED) {
+      await this.orderModel
+        .findOneAndUpdate(
+          { id: ret.orderId },
+          {
+            $set: {
+              orderStatus: OrderStatus.REFUNDED,
+              paymentStatus: PaymentStatus.REFUNDED,
+            },
+          },
+        )
+        .exec();
+    } else if (status === ReturnStatus.APPROVED) {
+      await this.orderModel
+        .findOneAndUpdate(
+          {
+            id: ret.orderId,
+            orderStatus: OrderStatus.DELIVERED,
+          },
+          { $set: { orderStatus: OrderStatus.RETURN_REQUESTED } },
+        )
+        .exec();
+    }
+
     return ret;
   }
 }

@@ -39,7 +39,7 @@ export class ReturnsController {
   @Roles(Role.ADMIN)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Admin: Get all return requests' })
-  async getAllAdminReturns() {
+  async getAllAdminReturns(): Promise<any> {
     const data = await this.returnsService.findAllAdminReturns();
     return { success: true, message: 'Admin returns list retrieved', data };
   }

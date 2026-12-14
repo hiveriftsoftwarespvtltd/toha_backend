@@ -235,6 +235,37 @@ export class Order {
 
   @Prop({ type: Date, default: null })
   lastTrackingUpdate: Date;
+
+  // --- DELHIVERY B2C REVERSE PICKUP (RVP) FIELDS ---
+  @Prop({ default: '' })
+  reverseDeliveryProvider: string;
+
+  @Prop({ type: String, enum: DeliveryStatus, default: DeliveryStatus.NOT_SHIPPED })
+  reverseDeliveryStatus: DeliveryStatus;
+
+  @Prop({ default: '', index: true })
+  reverseAwbNumber: string;
+
+  @Prop({ default: '' })
+  reverseShipmentId: string;
+
+  @Prop({ default: '' })
+  reverseType: string; // 'RETURN' | 'EXCHANGE'
+
+  @Prop({ default: '' })
+  reverseReason: string;
+
+  @Prop({ type: [OrderTrackingEventSchema], default: [] })
+  reverseTrackingEvents: OrderTrackingEvent[];
+
+  @Prop({ type: Date, default: null })
+  reverseCreatedAt: Date;
+
+  @Prop({ type: Date, default: null })
+  reverseDeliveredAt: Date;
+
+  @Prop({ type: Date, default: null })
+  lastReverseTrackingUpdate: Date;
 }
 
 export const OrderSchema = SchemaFactory.createForClass(Order);

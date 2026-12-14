@@ -285,7 +285,9 @@ export class DelhiveryService implements OnModuleInit {
         method: options.method || 'GET',
         headers: {
           Authorization: `Token ${token}`,
-          Accept: 'application/json',
+          Accept: options.expectBinary
+            ? 'application/pdf, application/octet-stream, application/json'
+            : 'application/json',
           ...(options.headers || {}),
         },
         body: options.body,
@@ -310,7 +312,12 @@ export class DelhiveryService implements OnModuleInit {
       );
     }
 
-    if (options.expectBinary && contentType.toLowerCase().includes('application/pdf')) {
+    const lowerContentType = contentType.toLowerCase();
+    if (
+      options.expectBinary &&
+      (lowerContentType.includes('application/pdf') ||
+        lowerContentType.includes('application/octet-stream'))
+    ) {
       const arrBuf = await response.arrayBuffer();
       if (!response.ok) {
         throw new BadGatewayException(`Delhivery PDF generation failed (HTTP ${response.status}).`);
@@ -577,7 +584,7 @@ export class DelhiveryService implements OnModuleInit {
       expectBinary: asPdf,
     });
 
-    if (res.buffer) {
+    if (res.buffer && res.buffer.length > 0) {
       return {
         format: 'pdf',
         buffer: res.buffer,
@@ -587,12 +594,58 @@ export class DelhiveryService implements OnModuleInit {
 
     const packages = Array.isArray(res.data?.packages) ? res.data.packages : [];
     const pkg = packages[0] || res.data;
+    const packagesFound = Number(res.data?.packages_found ?? packages.length ?? 0);
+
+    if (asPdf) {
+      const pdfUrl = String(
+        pkg?.pdf_download_link || res.data?.pdf_download_link || '',
+      ).trim();
+
+      if (/^https?:\/\//i.test(pdfUrl)) {
+        const pdfResponse = await fetch(pdfUrl, {
+          method: 'GET',
+          signal: AbortSignal.timeout(this.getTimeoutMs()),
+        });
+        if (!pdfResponse.ok) {
+          throw new BadGatewayException(
+            `Unable to download Delhivery PDF label from storage (HTTP ${pdfResponse.status}).`,
+          );
+        }
+        const pdfBuffer = Buffer.from(await pdfResponse.arrayBuffer());
+        if (pdfBuffer.length > 0) {
+          return {
+            format: 'pdf',
+            buffer: pdfBuffer,
+            data: pkg,
+          };
+        }
+      }
+
+      const encodedPdf = String(pkg?.pdf_encoding || res.data?.pdf_encoding || '').trim();
+      if (encodedPdf) {
+        const base64Clean = encodedPdf.replace(/^data:application\/pdf;base64,/i, '');
+        const decodedBuffer = Buffer.from(base64Clean, 'base64');
+        if (decodedBuffer.subarray(0, 4).toString('utf8') === '%PDF') {
+          return {
+            format: 'pdf',
+            buffer: decodedBuffer,
+            data: pkg,
+          };
+        }
+      }
+
+      const reason =
+        packagesFound === 0
+          ? `Delhivery returned no active label for AWB ${cleanWbn} (shipment may be cancelled or not manifested on Delhivery).`
+          : `Delhivery did not return a downloadable PDF label for AWB ${cleanWbn}. Use "Generate / Print Label" instead.`;
+      throw new BadRequestException(reason);
+    }
 
     return {
       format: 'json',
       buffer: null,
       data: pkg,
-      packagesFound: res.data?.packages_found ?? packages.length,
+      packagesFound,
     };
   }
 
@@ -701,6 +754,66 @@ export class DelhiveryService implements OnModuleInit {
       destination: shipment.Destination || '',
       scans,
       raw: shipment,
+    };
+  }
+
+  /**
+   * H. Cancel Shipment
+   * POST /api/p/edit
+   * Payload: { waybill, cancellation: 'true' }
+   */
+  async cancelShipment(waybill: string): Promise<{
+    waybill: string;
+    cancelled: boolean;
+    alreadyCancelled: boolean;
+    remark: string;
+    raw: any;
+  }> {
+    const cleanWbn = String(waybill || '').trim();
+    if (!cleanWbn) {
+      throw new BadRequestException(
+        'AWB / waybill number is required to cancel a Delhivery shipment.',
+      );
+    }
+
+    const { data } = await this.request<any>('/api/p/edit', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        waybill: cleanWbn,
+        cancellation: 'true',
+      }),
+      isBookingMutation: true,
+    });
+
+    const remark = String(
+      data?.remark || data?.rmk || data?.message || data?.error || '',
+    ).trim();
+
+    const alreadyCancelled = /already\s*cancel/i.test(remark);
+    const explicitlyFailed =
+      data?.status === false ||
+      data?.Success === false ||
+      data?.success === false ||
+      data?.error === true ||
+      (typeof data?.error === 'string' &&
+        data.error.trim().length > 0 &&
+        !alreadyCancelled);
+
+    if (explicitlyFailed && !alreadyCancelled) {
+      throw new BadRequestException(
+        remark || `Delhivery rejected shipment cancellation for AWB ${cleanWbn}.`,
+      );
+    }
+
+    return {
+      waybill: String(data?.waybill || cleanWbn).trim(),
+      cancelled: true,
+      alreadyCancelled,
+      remark: remark || `Shipment ${cleanWbn} cancelled on Delhivery.`,
+      raw: data,
     };
   }
 }

@@ -8,10 +8,28 @@ export class StoreSettings {
   @Prop({ default: 'Tohay Kids Festive Wear' })
   storeName: string;
 
-  @Prop({ default: 'admin@tohaykids.com' })
+  @Prop({ default: 'Tohay Kids' })
+  legalEntityName: string;
+
+  @Prop({ default: '08AXXPK4042L1ZU' })
+  gstin: string;
+
+  @Prop({ default: 'AXXPK4042L' })
+  pan: string;
+
+  @Prop({ default: 'Rajasthan' })
+  state: string;
+
+  @Prop({ default: '6209' })
+  hsnCode: string;
+
+  @Prop({ default: 'INV-' })
+  invoicePrefix: string;
+
+  @Prop({ default: 'tohaykids@gmail.com' })
   contactEmail: string;
 
-  @Prop({ default: '+91 98765 43210' })
+  @Prop({ default: '+91 92618 74142' })
   supportPhone: string;
 
   @Prop({ default: '₹' })
@@ -20,7 +38,7 @@ export class StoreSettings {
   @Prop({ default: 'INR' })
   currencyCode: string;
 
-  @Prop({ default: '' })
+  @Prop({ default: '7-KHA-9 Jaipur Jawahar Nagar Sector 7, Behind Old Antra Hospital, Jaipur, Rajasthan 302004' })
   address: string;
 
   @Prop({ default: 1499, type: Number })

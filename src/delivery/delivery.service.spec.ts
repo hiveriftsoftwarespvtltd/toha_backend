@@ -7,8 +7,9 @@ import {
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { DeliveryStatus, OrderStatus, PaymentStatus } from '../common/enums';
+import { DeliveryStatus, OrderStatus, PaymentStatus, ReturnStatus } from '../common/enums';
 import { DelhiveryService } from './delhivery.service';
+import { DeliverySyncScheduler } from './delivery-sync.scheduler';
 import { DeliveryService } from './delivery.service';
 
 class MockConfigService {
@@ -50,7 +51,11 @@ function createDocWrapper<T extends Record<string, any>>(
   const doc: any = {
     ...data,
     save: async () => {
-      const idx = store.findIndex((item) => item.id === doc.id || item.orderId === doc.orderId);
+      const idx = store.findIndex(
+        (item) =>
+          (doc.id !== undefined && item.id === doc.id) ||
+          (doc.orderId !== undefined && item.orderId === doc.orderId),
+      );
       if (idx >= 0) store[idx] = doc;
       else store.push(doc);
       return doc;
@@ -65,13 +70,14 @@ function matchesFilter(doc: any, filter: Record<string, any>): boolean {
       if (!val.some((sub) => matchesFilter(doc, sub))) return false;
       continue;
     }
-    if (val && typeof val === 'object' && '$ne' in val) {
-      if (doc[key] === val.$ne) return false;
-      continue;
-    }
-    if (val && typeof val === 'object' && '$exists' in val) {
-      const exists = doc[key] !== undefined;
-      if (exists !== val.$exists) return false;
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      if ('$ne' in val && doc[key] === val.$ne) return false;
+      if ('$in' in val && Array.isArray(val.$in) && !val.$in.includes(doc[key])) return false;
+      if ('$nin' in val && Array.isArray(val.$nin) && val.$nin.includes(doc[key])) return false;
+      if ('$exists' in val) {
+        const exists = doc[key] !== undefined;
+        if (exists !== val.$exists) return false;
+      }
       continue;
     }
     if (doc[key] !== val) return false;
@@ -80,10 +86,30 @@ function matchesFilter(doc: any, filter: Record<string, any>): boolean {
 }
 
 function createInMemoryModel(store: any[], keyField = 'id') {
-  return {
-    findOne: (filter: Record<string, any>) => ({
-      exec: async () => store.find((item) => matchesFilter(item, filter)) || null,
-    }),
+  const ModelFn: any = function (record: any) {
+    return createDocWrapper(record, store);
+  };
+  return Object.assign(ModelFn, {
+    findOne: (filter: Record<string, any>) => {
+      const execFn = async () => store.find((item) => matchesFilter(item, filter)) || null;
+      return {
+        sort: () => ({ exec: execFn }),
+        exec: execFn,
+      };
+    },
+    find: (filter: Record<string, any> = {}) => {
+      let maxCount = Infinity;
+      const execFn = async () => store.filter((item) => matchesFilter(item, filter)).slice(0, maxCount);
+      const chain: any = {
+        sort: () => chain,
+        limit: (n: number) => {
+          maxCount = n;
+          return chain;
+        },
+        exec: execFn,
+      };
+      return chain;
+    },
     findById: (_id: string) => ({
       exec: async () => store.find((item) => item._id === _id) || null,
     }),
@@ -123,7 +149,7 @@ function createInMemoryModel(store: any[], keyField = 'id') {
       return wrapped;
     },
     _keyField: keyField,
-  };
+  });
 }
 
 describe('Delhivery B2C Shipping Integration', () => {
@@ -755,5 +781,394 @@ describe('Delhivery B2C Shipping Integration', () => {
       deliveryService.mapDelhiveryStatusToDeliveryStatus('Undelivered - Customer Refused', 'UD', '', true),
       DeliveryStatus.DELIVERY_FAILED,
     );
+  });
+
+  it('7. cancels Delhivery shipment via /api/p/edit, handles idempotency, and blocks delivered or unshipped orders', async () => {
+    // Missing AWB / unshipped order must reject
+    await assert.rejects(
+      () => deliveryService.cancelShipment('TK10483'),
+      (err: any) => err instanceof BadRequestException,
+    );
+
+    // Seed active Delhivery shipment on TK10482
+    orderStore[0].deliveryProvider = 'DELHIVERY';
+    orderStore[0].awbNumber = '1234567890999';
+    orderStore[0].deliveryStatus = DeliveryStatus.SHIPMENT_CREATED;
+    orderStore[0].orderStatus = OrderStatus.PROCESSING;
+    orderStore[0].pickupRequestStatus = 'SCHEDULED';
+    shipmentStore.push({
+      orderId: 'TK10482',
+      provider: 'DELHIVERY',
+      awbNumber: '1234567890999',
+      status: DeliveryStatus.SHIPMENT_CREATED,
+      trackingEvents: [],
+    });
+
+    mockFetch((url, init) => {
+      if (url.includes('/api/p/edit')) {
+        assert.equal(init.method, 'POST');
+        const payload = JSON.parse(String(init.body || '{}'));
+        assert.equal(payload.waybill, '1234567890999');
+        assert.equal(payload.cancellation, 'true');
+        return jsonResponse({
+          status: true,
+          waybill: '1234567890999',
+          remark: 'Order has been cancelled',
+        });
+      }
+      return jsonResponse({ unexpected: url }, 404);
+    });
+
+    const cancelRes = await deliveryService.cancelShipment('TK10482');
+    assert.equal(cancelRes.alreadyCancelled, false);
+    assert.equal(cancelRes.awbNumber, '1234567890999');
+    assert.equal(orderStore[0].deliveryStatus, DeliveryStatus.CANCELLED);
+    assert.equal(orderStore[0].orderStatus, OrderStatus.CANCELLED);
+    assert.equal(orderStore[0].pickupRequestStatus, 'CANCELLED');
+    assert.equal(shipmentStore[0].status, DeliveryStatus.CANCELLED);
+    assert.equal(fetchCalls.length, 1);
+
+    // Idempotent retry makes no duplicate API call
+    const retryRes = await deliveryService.cancelShipment('TK10482');
+    assert.equal(retryRes.alreadyCancelled, true);
+    assert.equal(fetchCalls.length, 1);
+
+    // Delivered order cannot be cancelled
+    orderStore[1].deliveryProvider = 'DELHIVERY';
+    orderStore[1].awbNumber = '999888777666';
+    orderStore[1].deliveryStatus = DeliveryStatus.DELIVERED;
+    await assert.rejects(
+      () => deliveryService.cancelShipment('TK10483'),
+      (err: any) => err instanceof BadRequestException,
+    );
+
+    // Delhivery API rejection preserves non-cancelled status and stores lastApiError
+    orderStore[1].deliveryStatus = DeliveryStatus.PICKED_UP;
+    mockFetch((url) => {
+      if (url.includes('/api/p/edit')) {
+        return jsonResponse({
+          status: false,
+          remark: 'Shipment cannot be cancelled in current state',
+        });
+      }
+      return jsonResponse({ unexpected: url }, 404);
+    });
+
+    await assert.rejects(
+      () => deliveryService.cancelShipment('TK10483'),
+      (err: any) =>
+        err instanceof BadRequestException &&
+        err.message.includes('Shipment cannot be cancelled in current state'),
+    );
+    assert.equal(orderStore[1].deliveryStatus, DeliveryStatus.PICKED_UP);
+
+    // Syncing Delhivery dashboard cancellation via webhook or tracking updates BOTH deliveryStatus and orderStatus to CANCELLED
+    orderStore[1].orderStatus = OrderStatus.SHIPPED;
+    const cancelHook = await deliveryService.handleWebhook(
+      {
+        Shipment: {
+          AWB: '999888777666',
+          ReferenceNo: 'TK10483',
+          Status: {
+            Status: 'Cancelled',
+            StatusType: 'CN',
+            StatusLocation: 'Delhivery One Dashboard',
+            Instructions: 'Order cancelled by seller',
+            StatusDateTime: '2026-12-12T14:45:00Z',
+          },
+        },
+      },
+      'hook-secret-123',
+    );
+    assert.equal(cancelHook.processed, true);
+    assert.equal(cancelHook.deliveryStatus, DeliveryStatus.CANCELLED);
+    assert.equal(cancelHook.orderStatus, OrderStatus.CANCELLED);
+    assert.equal(orderStore[1].orderStatus, OrderStatus.CANCELLED);
+
+    // PDF label download via Delhivery pdf_download_link JSON response & empty/cancelled AWB error
+    orderStore[0].deliveryStatus = DeliveryStatus.SHIPMENT_CREATED;
+    mockFetch((url) => {
+      if (url.includes('/api/p/packing_slip') && url.includes('pdf=true')) {
+        return jsonResponse({
+          packages_found: 1,
+          packages: [
+            {
+              wbn: '1234567890999',
+              pdf_download_link: 'https://delhivery-s3.example.com/label-123.pdf',
+            },
+          ],
+        });
+      }
+      if (url === 'https://delhivery-s3.example.com/label-123.pdf') {
+        return new Response(new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]), {
+          status: 200,
+          headers: { 'content-type': 'application/pdf' },
+        });
+      }
+      return jsonResponse({ unexpected: url }, 404);
+    });
+
+    const pdfViaLink = await deliveryService.generateShippingLabel('TK10482', true, '4R');
+    assert.equal(pdfViaLink.format, 'pdf');
+    assert.equal(pdfViaLink.buffer?.toString('utf8'), '%PDF-');
+
+    mockFetch((url) => {
+      if (url.includes('/api/p/packing_slip')) {
+        return jsonResponse({ packages_found: 0, packages: [] });
+      }
+      return jsonResponse({ unexpected: url }, 404);
+    });
+    await assert.rejects(
+      () => deliveryService.generateShippingLabel('TK10482', true, '4R'),
+      (err: any) =>
+        err instanceof BadRequestException &&
+        err.message.includes('no active label'),
+    );
+  });
+
+  it('8. creates, syncs (DTO -> RETURNED + RECEIVED), and cancels Delhivery Reverse Pickup (RVP) with payment_mode=Pickup', async () => {
+    const returnStore: any[] = [];
+    const returnModel = createInMemoryModel(returnStore, 'id');
+    const orderModelLocal = createInMemoryModel(orderStore, 'id');
+    const shipmentModelLocal = createInMemoryModel(shipmentStore, 'orderId');
+    const settingsModelLocal = createInMemoryModel(settingsStore, '_id');
+
+    const rvpDeliveryService = new DeliveryService(
+      orderModelLocal as any,
+      shipmentModelLocal as any,
+      settingsModelLocal as any,
+      delhiveryService,
+      config as any,
+      returnModel as any,
+    );
+
+    // Non-delivered order must reject reverse pickup
+    await assert.rejects(
+      () => rvpDeliveryService.createReversePickup({ orderId: 'TK10485', type: 'RETURN' }),
+      (err: any) => err instanceof BadRequestException,
+    );
+
+    // Delivered order TK10482 with existing forward shipment
+    orderStore[0].orderStatus = OrderStatus.DELIVERED;
+    orderStore[0].deliveryProvider = 'DELHIVERY';
+    orderStore[0].deliveryStatus = DeliveryStatus.DELIVERED;
+    orderStore[0].awbNumber = 'FWD1234567890';
+
+    mockFetch((url, init) => {
+      if (url.includes('filter_codes=110001')) {
+        return jsonResponse({
+          delivery_codes: [
+            {
+              postal_code: {
+                pin: 110001,
+                pre_paid: 'Y',
+                cod: 'Y',
+                pickup: 'Y',
+                city: 'New Delhi',
+                state_code: 'DL',
+                remarks: '',
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('/api/cmu/create.json')) {
+        const rawBody = String(init.body || '');
+        const encodedData = rawBody.split('data=')[1] || '';
+        const parsed = JSON.parse(decodeURIComponent(encodedData));
+        const shp = parsed.shipments[0];
+        assert.equal(shp.payment_mode, 'Pickup');
+        assert.equal(shp.cod_amount, '0');
+        assert.equal(shp.order, 'RVP-TK10482');
+        assert.equal(shp.pin, '110001');
+        assert.equal(shp.return_pin, '302004');
+        return jsonResponse({
+          success: true,
+          upload_wbn: 'RVP-UPL-1',
+          packages: [{ waybill: 'RVP999000111', status: 'Success' }],
+        });
+      }
+      return jsonResponse({ unexpected: url }, 404);
+    });
+
+    const rvpRes = await rvpDeliveryService.createReversePickup({
+      orderId: 'TK10482',
+      type: 'EXCHANGE',
+      reason: 'Need larger size 8-9Y',
+      idempotencyKey: 'rvp-key-1',
+    });
+
+    assert.equal(rvpRes.awbNumber, 'RVP999000111');
+    assert.equal(orderStore[0].awbNumber, 'FWD1234567890');
+    assert.equal(orderStore[0].deliveryStatus, DeliveryStatus.DELIVERED);
+    assert.equal(orderStore[0].reverseAwbNumber, 'RVP999000111');
+    assert.equal(orderStore[0].reverseDeliveryStatus, DeliveryStatus.PICKUP_SCHEDULED);
+    assert.equal(orderStore[0].orderStatus, OrderStatus.RETURN_REQUESTED);
+    assert.equal(returnStore.length, 1);
+    assert.equal(returnStore[0].status, ReturnStatus.PICKUP_SCHEDULED);
+    assert.equal(returnStore[0].reverseAwbNumber, 'RVP999000111');
+
+    // Idempotent replay works & non-idempotent duplicate rejects
+    const replay = await rvpDeliveryService.createReversePickup({
+      orderId: 'TK10482',
+      idempotencyKey: 'rvp-key-1',
+    });
+    assert.equal(replay.idempotentReplay, true);
+    await assert.rejects(
+      () => rvpDeliveryService.createReversePickup({ orderId: 'TK10482', idempotencyKey: 'other' }),
+      (err: any) => err instanceof ConflictException,
+    );
+
+    // Webhook DTO (Delivered to Origin) transitions order -> RETURNED and return -> RECEIVED
+    const hookRes = await rvpDeliveryService.handleWebhook(
+      {
+        Shipment: {
+          AWB: 'RVP999000111',
+          ReferenceNo: 'RVP-TK10482',
+          Status: {
+            Status: 'DTO',
+            StatusType: 'DL',
+            StatusLocation: 'Jaipur Warehouse',
+            Instructions: 'Delivered to Origin',
+            StatusDateTime: '2026-12-16T15:00:00Z',
+          },
+        },
+      },
+      'hook-secret-123',
+    );
+    assert.equal(hookRes.processed, true);
+    assert.equal(hookRes.isReverse, true);
+    assert.equal(orderStore[0].reverseDeliveryStatus, DeliveryStatus.DELIVERED);
+    assert.equal(orderStore[0].orderStatus, OrderStatus.RETURNED);
+    assert.equal(returnStore[0].status, ReturnStatus.RECEIVED);
+
+    // Cancel active RVP before pickup
+    orderStore[1].orderStatus = OrderStatus.RETURN_REQUESTED;
+    orderStore[1].reverseDeliveryProvider = 'DELHIVERY';
+    orderStore[1].reverseAwbNumber = 'RVP777888999';
+    orderStore[1].reverseDeliveryStatus = DeliveryStatus.PICKUP_SCHEDULED;
+    mockFetch((url) => {
+      if (url.includes('/api/p/edit')) {
+        return jsonResponse({ status: true, waybill: 'RVP777888999', remark: 'RVP cancelled' });
+      }
+      return jsonResponse({ unexpected: url }, 404);
+    });
+    const cancelRvpRes = await rvpDeliveryService.cancelReversePickup('TK10483');
+    assert.equal(cancelRvpRes.awbNumber, 'RVP777888999');
+    assert.equal(orderStore[1].reverseDeliveryStatus, DeliveryStatus.CANCELLED);
+
+    // Delhivery X-PNP & DTUP-210 ("Not Picked" + "Shipment not received from client" / "Seller cancelled the order") map to CANCELLED
+    assert.equal(
+      rvpDeliveryService.mapDelhiveryStatusToDeliveryStatus(
+        'Not Picked',
+        'UD',
+        'X-PNP',
+        true,
+        false,
+        'Shipment not received from client',
+      ),
+      DeliveryStatus.CANCELLED,
+    );
+    assert.equal(
+      rvpDeliveryService.mapDelhiveryStatusToDeliveryStatus(
+        'Not Picked',
+        'UD',
+        'DTUP-210',
+        true,
+        false,
+        'Seller cancelled the order',
+      ),
+      DeliveryStatus.CANCELLED,
+    );
+  });
+
+  it('9. syncAllActiveShipments & DeliverySyncScheduler sync active forward + reverse shipments and skip terminal/cached orders', async () => {
+    // Active forward shipment (TK10482 - stale lastTrackingUpdate -> needs sync -> Delivered!)
+    orderStore[0].deliveryProvider = 'DELHIVERY';
+    orderStore[0].awbNumber = 'FWD-SYNC-1';
+    orderStore[0].deliveryStatus = DeliveryStatus.OUT_FOR_DELIVERY;
+    orderStore[0].orderStatus = OrderStatus.OUT_FOR_DELIVERY;
+    orderStore[0].lastTrackingUpdate = new Date(Date.now() - 20 * 60 * 1000);
+
+    // Active reverse shipment (TK10483 - stale lastReverseTrackingUpdate -> needs sync -> DTO/RETURNED!)
+    orderStore[1].orderStatus = OrderStatus.RETURN_REQUESTED;
+    orderStore[1].reverseDeliveryProvider = 'DELHIVERY';
+    orderStore[1].reverseAwbNumber = 'RVP-SYNC-2';
+    orderStore[1].reverseDeliveryStatus = DeliveryStatus.PICKUP_SCHEDULED;
+    orderStore[1].lastReverseTrackingUpdate = new Date(Date.now() - 20 * 60 * 1000);
+
+    // Terminal order (TK10484 - CANCELLED -> must NOT be polled)
+    orderStore[2].deliveryProvider = 'DELHIVERY';
+    orderStore[2].awbNumber = 'TERM-CANCEL-3';
+    orderStore[2].deliveryStatus = DeliveryStatus.CANCELLED;
+
+    mockFetch((url) => {
+      if (url.includes('waybill=FWD-SYNC-1')) {
+        return jsonResponse({
+          ShipmentData: [
+            {
+              Shipment: {
+                AWB: 'FWD-SYNC-1',
+                ReferenceNo: 'TK10482',
+                DeliveryDate: '2026-12-14T14:00:00Z',
+                Status: {
+                  Status: 'Delivered',
+                  StatusType: 'DL',
+                  StatusLocation: 'Delhi_South',
+                  Instructions: 'Delivered to customer',
+                  StatusDateTime: '2026-12-14T14:00:00Z',
+                },
+                Scans: [],
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('waybill=RVP-SYNC-2')) {
+        return jsonResponse({
+          ShipmentData: [
+            {
+              Shipment: {
+                AWB: 'RVP-SYNC-2',
+                ReferenceNo: 'RVP-TK10483',
+                DeliveryDate: '2026-12-14T14:15:00Z',
+                Status: {
+                  Status: 'DTO',
+                  StatusType: 'DL',
+                  StatusLocation: 'Jaipur Warehouse',
+                  Instructions: 'Delivered to Origin',
+                  StatusDateTime: '2026-12-14T14:15:00Z',
+                },
+                Scans: [],
+              },
+            },
+          ],
+        });
+      }
+      return jsonResponse({ unexpected: url }, 404);
+    });
+
+    const scheduler = new DeliverySyncScheduler(
+      deliveryService,
+      delhiveryService,
+      config as any,
+    );
+    const batchRes: any = await scheduler.runScheduledSync('interval');
+
+    assert.equal(batchRes.forwardChecked, 1);
+    assert.equal(batchRes.forwardUpdated, 1);
+    assert.equal(batchRes.reverseChecked, 1);
+    assert.equal(batchRes.reverseUpdated, 1);
+    assert.equal(batchRes.failures.length, 0);
+    assert.equal(orderStore[0].deliveryStatus, DeliveryStatus.DELIVERED);
+    assert.equal(orderStore[0].orderStatus, OrderStatus.DELIVERED);
+    assert.equal(orderStore[1].reverseDeliveryStatus, DeliveryStatus.DELIVERED);
+    assert.equal(orderStore[1].orderStatus, OrderStatus.RETURNED);
+    assert.equal(fetchCalls.length, 2);
+
+    const schedStatus = scheduler.getStatus();
+    assert.equal(schedStatus.intervalMinutes, 15);
+    assert.ok(schedStatus.lastRunAt);
+    scheduler.onModuleDestroy();
   });
 });
