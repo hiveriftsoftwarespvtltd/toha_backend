@@ -18,7 +18,12 @@ export class MagicCheckoutService {
   private readonly logger = new Logger(MagicCheckoutService.name);
   private readonly recentOrderSubtotals = new Map<
     string,
-    { subtotalPaise: number; expiresAt: number }
+    {
+      subtotalPaise: number;
+      payablePaise?: number;
+      appliedCouponCode?: string;
+      expiresAt: number;
+    }
   >();
 
   constructor(
@@ -74,7 +79,13 @@ export class MagicCheckoutService {
     return String(body?.order_id || query?.order_id || '').trim();
   }
 
-  private recordOrderSubtotal(orderId: string, receipt: string, subtotalPaise: number) {
+  private recordOrderSubtotal(
+    orderId: string,
+    receipt: string,
+    subtotalPaise: number,
+    payablePaise?: number,
+    appliedCouponCode?: string,
+  ) {
     if (!Number.isFinite(subtotalPaise) || subtotalPaise <= 0) return;
     const now = Date.now();
     if (this.recentOrderSubtotals.size > 500) {
@@ -86,10 +97,28 @@ export class MagicCheckoutService {
     }
     const payload = {
       subtotalPaise: Math.round(subtotalPaise),
+      payablePaise:
+        payablePaise && Number.isFinite(payablePaise) && payablePaise > 0
+          ? Math.round(payablePaise)
+          : Math.round(subtotalPaise),
+      appliedCouponCode: String(appliedCouponCode || '').trim().toUpperCase(),
       expiresAt: now + 60 * 60 * 1000,
     };
     if (orderId) this.recentOrderSubtotals.set(orderId, payload);
     if (receipt) this.recentOrderSubtotals.set(receipt, payload);
+  }
+
+  private getCachedOrderContext(orderId: string, receiptId?: string) {
+    const now = Date.now();
+    for (const cacheKey of [orderId, receiptId]) {
+      if (cacheKey) {
+        const cached = this.recentOrderSubtotals.get(cacheKey);
+        if (cached && cached.expiresAt > now) {
+          return cached;
+        }
+      }
+    }
+    return null;
   }
 
   private sumLineItemsPaise(items: any): number {
@@ -269,6 +298,24 @@ export class MagicCheckoutService {
   async getPromotions(body: any) {
     this.logger.log(`Magic Checkout Get Promotions requested: ${JSON.stringify(body)}`);
     try {
+      const orderId = this.extractRazorpayOrderId(body);
+      const receiptId = String(body?.order_id || '').trim();
+      const cachedContext = this.getCachedOrderContext(orderId, receiptId);
+
+      let fetchedOrder: any = null;
+      if (orderId.startsWith('order_')) {
+        fetchedOrder = await this.fetchRazorpayOrderSafe(orderId);
+      }
+
+      const appliedStorefrontCoupon = String(
+        cachedContext?.appliedCouponCode || fetchedOrder?.notes?.couponCode || '',
+      )
+        .trim()
+        .toUpperCase();
+      if (appliedStorefrontCoupon) {
+        return { promotions: [] };
+      }
+
       const now = new Date();
       const coupons = await this.couponModel
         .find({
@@ -285,7 +332,7 @@ export class MagicCheckoutService {
 
       const hasRestrictedCoupons = validCoupons.some((c) => isCouponUserRestricted(c));
       const identity = hasRestrictedCoupons
-        ? await this.resolveCustomerIdentity(body, this.extractRazorpayOrderId(body))
+        ? await this.resolveCustomerIdentity(body, orderId, fetchedOrder)
         : { email: '', phone: '' };
 
       const visibleCoupons = validCoupons.filter(
@@ -322,6 +369,8 @@ export class MagicCheckoutService {
     this.logger.log(`Magic Checkout Apply Promotion requested: ${JSON.stringify(body)}`);
     const code = String(body?.code || body?.promotion_code || '').trim().toUpperCase();
     const orderId = this.extractRazorpayOrderId(body);
+    const receiptId = String(body?.order_id || '').trim();
+    const cachedContext = this.getCachedOrderContext(orderId, receiptId);
 
     if (!code) {
       return {
@@ -332,17 +381,47 @@ export class MagicCheckoutService {
 
     let cartTotalInPaise =
       Number(body?.cart?.cart_total) ||
+      Number(body?.order_amount) ||
+      Number(body?.total_amount) ||
       Number(body?.amount) ||
+      this.sumLineItemsPaise(body?.line_items) ||
+      this.sumLineItemsPaise(body?.cart?.items) ||
       0;
 
     let fetchedOrder: any = null;
-    if (cartTotalInPaise <= 0 && orderId) {
+    if (orderId.startsWith('order_')) {
       fetchedOrder = await this.fetchRazorpayOrderSafe(orderId);
+    }
+
+    const appliedStorefrontCoupon = String(
+      cachedContext?.appliedCouponCode || fetchedOrder?.notes?.couponCode || '',
+    )
+      .trim()
+      .toUpperCase();
+    if (appliedStorefrontCoupon) {
+      return {
+        failure_code: 'INVALID_PROMOTION',
+        failure_reason: `Coupon "${appliedStorefrontCoupon}" is already applied to your bag.`,
+      };
+    }
+
+    if (cartTotalInPaise <= 0 && cachedContext) {
+      cartTotalInPaise = Number(cachedContext.payablePaise || cachedContext.subtotalPaise || 0);
+    }
+
+    if (cartTotalInPaise <= 0 && fetchedOrder) {
       cartTotalInPaise =
         Number(fetchedOrder?.line_items_total) ||
         Number(fetchedOrder?.amount) ||
+        Number(fetchedOrder?.notes?.cart_subtotal_paise) ||
         0;
     }
+
+    const minOrderCheckPaise = Math.max(
+      cartTotalInPaise,
+      Number(fetchedOrder?.notes?.cart_subtotal_paise) || 0,
+      Number(cachedContext?.subtotalPaise) || 0,
+    );
 
     const coupon = await this.couponModel
       .findOne({
@@ -378,7 +457,7 @@ export class MagicCheckoutService {
     }
 
     const minCartValueInPaise = Math.round((Number(coupon.minimumOrderValue) || 0) * 100);
-    if (minCartValueInPaise > 0 && cartTotalInPaise < minCartValueInPaise) {
+    if (minCartValueInPaise > 0 && minOrderCheckPaise < minCartValueInPaise) {
       return {
         failure_code: 'REQUIREMENT_NOT_MET',
         failure_reason: `Minimum cart value of ₹${coupon.minimumOrderValue} is required for coupon "${coupon.code}".`,
@@ -456,7 +535,15 @@ export class MagicCheckoutService {
     const cachedSubtotalPaise =
       Number(payload.notes?.cart_subtotal_paise) ||
       Math.round((Number(payload.amount) || 0) * 100);
-    this.recordOrderSubtotal(createdOrderId, receipt, cachedSubtotalPaise);
+    const cachedPayablePaise = Math.round((Number(payload.amount) || 0) * 100);
+    const appliedCouponCode = String(payload.notes?.couponCode || '').trim().toUpperCase();
+    this.recordOrderSubtotal(
+      createdOrderId,
+      receipt,
+      cachedSubtotalPaise,
+      cachedPayablePaise,
+      appliedCouponCode,
+    );
 
     return orderResult;
   }

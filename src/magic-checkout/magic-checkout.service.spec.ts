@@ -258,4 +258,90 @@ describe('MagicCheckoutService Coupon Apply Contract', () => {
     });
     assert.equal(noSubtotalSafeDefault.addresses[0].shipping_methods[0].shipping_fee, 9900);
   });
+
+  it('resolves receipt order_id via cache/razorpay_order_id in applyPromotion and blocks double-applying storefront coupons', async () => {
+    const coupons = [
+      {
+        _id: 'coupon-fest100',
+        code: 'FEST100',
+        title: 'FEST100 Discount Coupon',
+        type: CouponType.PERCENTAGE,
+        value: 20,
+        minimumOrderValue: 100,
+        maximumDiscount: 0,
+        status: 'Active',
+        isActive: true,
+      },
+    ];
+    const ordersServiceMock: any = {
+      validateStockForItems: async () => {},
+    };
+    const paymentsServiceMock: any = {
+      getKeyId: () => 'rzp_live_test123',
+      createRazorpayOrder: async (amount: number, receipt: string) => ({
+        id: 'order_cached_100',
+        amount: Math.round(amount * 100),
+        currency: 'INR',
+        key: 'rzp_live_test123',
+        receipt,
+      }),
+      getRazorpayClient: () => ({
+        orders: {
+          fetch: async (id: string) =>
+            id === 'order_with_store_coupon'
+              ? {
+                  id,
+                  amount: 160000,
+                  line_items_total: 160000,
+                  notes: {
+                    couponCode: 'FEST100',
+                    cart_subtotal_paise: '200000',
+                  },
+                }
+              : { id, amount: 200000, line_items_total: 200000 },
+        },
+      }),
+    };
+    const couponModelMock: any = {
+      find: () => ({ exec: async () => coupons }),
+      findOne: (filter: any) => ({
+        exec: async () => coupons.find((c) => c.code === filter.code) || null,
+      }),
+    };
+
+    const service = new MagicCheckoutService(
+      ordersServiceMock,
+      paymentsServiceMock,
+      {} as any,
+      couponModelMock,
+    );
+
+    // 1. Order created without storefront coupon -> applyPromotion works even with receipt order_id
+    await service.createMagicOrder({
+      amount: 2000,
+      receipt: 'rcpt_magic_fresh',
+      notes: { cart_subtotal_paise: '200000' },
+    });
+
+    const appliedViaReceipt: any = await service.applyPromotion({
+      order_id: 'rcpt_magic_fresh',
+      code: 'FEST100',
+    });
+    assert.ok(appliedViaReceipt.promotion);
+    assert.equal(appliedViaReceipt.promotion.value, 40000); // 20% of ₹2,000
+
+    // 2. Order created with storefront coupon already applied -> hide & block duplicate coupon in Magic Checkout
+    const hiddenPromos = await service.getPromotions({
+      order_id: 'rcpt_magic_discounted',
+      razorpay_order_id: 'order_with_store_coupon',
+    });
+    assert.deepEqual(hiddenPromos.promotions, []);
+
+    const blockedApply: any = await service.applyPromotion({
+      order_id: 'rcpt_magic_discounted',
+      razorpay_order_id: 'order_with_store_coupon',
+      code: 'FEST100',
+    });
+    assert.equal(blockedApply.failure_code, 'INVALID_PROMOTION');
+  });
 });
