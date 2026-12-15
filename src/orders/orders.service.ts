@@ -503,35 +503,104 @@ export class OrdersService {
     const order = await this.orderModel.findOne({ id: orderId }).exec();
     if (!order) throw new NotFoundException(`Order #${orderId} not found`);
 
+    const currentOrderStatus = String(order.orderStatus || '').toUpperCase().trim() as OrderStatus;
+    const targetStatus = String(newStatus || '').toUpperCase().trim() as OrderStatus;
+    const deliveryStatus = String(order.deliveryStatus || DeliveryStatus.NOT_SHIPPED).toUpperCase().trim();
+
+    if (!targetStatus) {
+      throw new BadRequestException('Target order status is required.');
+    }
+
+    if (targetStatus === currentOrderStatus) {
+      return order;
+    }
+
     const hasActiveDelhiveryAwb =
       order.deliveryProvider === 'DELHIVERY' &&
       Boolean(String(order.awbNumber || '').trim()) &&
-      order.deliveryStatus !== DeliveryStatus.NOT_SHIPPED &&
-      order.deliveryStatus !== DeliveryStatus.CANCELLED;
+      deliveryStatus !== DeliveryStatus.NOT_SHIPPED &&
+      deliveryStatus !== DeliveryStatus.CANCELLED;
 
-    if (newStatus === OrderStatus.CANCELLED && hasActiveDelhiveryAwb && this.deliveryService) {
-      const cancelled = await this.deliveryService.cancelShipment(
-        order.id,
-        'Order cancelled from Admin Dashboard',
+    // 1. Cancelled orders/shipments are terminal (only allow reconciling stale non-cancelled orderStatus -> CANCELLED)
+    if (currentOrderStatus === OrderStatus.CANCELLED || deliveryStatus === DeliveryStatus.CANCELLED) {
+      if (deliveryStatus === DeliveryStatus.CANCELLED && targetStatus === OrderStatus.CANCELLED) {
+        order.orderStatus = OrderStatus.CANCELLED;
+        order.timeline = [
+          ...(Array.isArray(order.timeline) ? order.timeline : []).filter(
+            (t) => String(t.status || '').toLowerCase() !== 'cancelled',
+          ),
+          {
+            status: 'Cancelled',
+            date: new Date().toLocaleString(),
+            completed: true,
+            note: order.awbNumber
+              ? `Delhivery AWB ${order.awbNumber} cancelled`
+              : 'Order cancelled by admin',
+          },
+        ];
+        return await order.save();
+      }
+      throw new BadRequestException(
+        `Order #${order.id} is already cancelled and its status cannot be changed.`,
       );
-      return cancelled.order;
     }
 
-    order.orderStatus = newStatus;
-    if (newStatus === OrderStatus.DELIVERED) {
+    // 2. Delivered / post-delivery orders cannot revert to pre-delivery states or be cancelled manually
+    const postDeliveryStatuses = new Set<string>([
+      OrderStatus.DELIVERED,
+      OrderStatus.RETURN_REQUESTED,
+      OrderStatus.RETURNED,
+      OrderStatus.REFUNDED,
+    ]);
+    if (postDeliveryStatuses.has(currentOrderStatus) || deliveryStatus === DeliveryStatus.DELIVERED) {
+      const allowedPostDelivery = new Set<string>([
+        OrderStatus.RETURN_REQUESTED,
+        OrderStatus.RETURNED,
+        OrderStatus.REFUNDED,
+      ]);
+      if (!allowedPostDelivery.has(targetStatus)) {
+        throw new BadRequestException(
+          `Order #${order.id} is already delivered (${currentOrderStatus}). Use Returns & Refunds for post-delivery updates.`,
+        );
+      }
+    }
+
+    // 3. Active Delhivery shipment: transit milestones are auto-synced by Delhivery; only cancellation is allowed manually
+    if (hasActiveDelhiveryAwb) {
+      if (targetStatus !== OrderStatus.CANCELLED) {
+        throw new BadRequestException(
+          `Order #${order.id} has active Delhivery AWB ${order.awbNumber}. Transit status updates automatically via Delhivery; only cancellation is permitted manually.`,
+        );
+      }
+      if (deliveryStatus === DeliveryStatus.RTO) {
+        throw new BadRequestException(
+          `Order #${order.id} (AWB ${order.awbNumber}) is in RTO and cannot be cancelled manually.`,
+        );
+      }
+      if (this.deliveryService) {
+        const cancelled = await this.deliveryService.cancelShipment(
+          order.id,
+          'Order cancelled from Admin Dashboard',
+        );
+        return cancelled.order;
+      }
+    }
+
+    order.orderStatus = targetStatus;
+    if (targetStatus === OrderStatus.DELIVERED) {
       order.paymentStatus = PaymentStatus.PAID;
     }
 
     const timeline = Array.isArray(order.timeline) ? [...order.timeline] : [];
-    const hasMatch = timeline.some((t) => t.status.toLowerCase() === newStatus.toLowerCase());
+    const hasMatch = timeline.some((t) => t.status.toLowerCase() === targetStatus.toLowerCase());
     if (hasMatch) {
       order.timeline = timeline.map((t) => {
-        if (t.status.toLowerCase() === newStatus.toLowerCase()) {
+        if (t.status.toLowerCase() === targetStatus.toLowerCase()) {
           return { ...t, completed: true, date: new Date().toLocaleString() };
         }
         return t;
       });
-    } else if (newStatus === OrderStatus.CANCELLED) {
+    } else if (targetStatus === OrderStatus.CANCELLED) {
       order.timeline = [
         ...timeline,
         {

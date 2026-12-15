@@ -54,14 +54,17 @@ export class MagicCheckoutController {
    * Method: GET / POST
    */
   @Get('coupons')
-  async getPromotionsGet() {
-    return await this.magicCheckoutService.getPromotions({});
+  async getPromotionsGet(@Query() query: any) {
+    return await this.magicCheckoutService.getPromotions(query || {});
   }
 
   @Post('coupons')
   @HttpCode(HttpStatus.OK)
-  async getPromotionsPost(@Body() body: any) {
-    return await this.magicCheckoutService.getPromotions(body);
+  async getPromotionsPost(@Body() body: any, @Query() query: any) {
+    return await this.magicCheckoutService.getPromotions({
+      ...(query || {}),
+      ...(body || {}),
+    });
   }
 
   /**
@@ -69,8 +72,11 @@ export class MagicCheckoutController {
    * Method: POST
    */
   @Post('coupons/apply')
-  async applyPromotion(@Body() body: any, @Res() res: Response) {
-    const result = await this.magicCheckoutService.applyPromotion(body);
+  async applyPromotion(@Body() body: any, @Query() query: any, @Res() res: Response) {
+    const result = await this.magicCheckoutService.applyPromotion({
+      ...(query || {}),
+      ...(body || {}),
+    });
     if ((result as any)?.failure_code) {
       return res.status(HttpStatus.BAD_REQUEST).json(result);
     }

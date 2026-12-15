@@ -1170,5 +1170,15 @@ describe('Delhivery B2C Shipping Integration', () => {
     assert.equal(schedStatus.intervalMinutes, 15);
     assert.ok(schedStatus.lastRunAt);
     scheduler.onModuleDestroy();
+
+    // Cancelled Delhivery shipment with stale CONFIRMED orderStatus must be ineligible for re-dispatch and reconciled to CANCELLED
+    orderStore[2].orderStatus = OrderStatus.CONFIRMED;
+    orderStore[2].deliveryStatus = DeliveryStatus.CANCELLED;
+    const cancelledElig = deliveryService.evaluateOrderEligibility(orderStore[2]);
+    assert.equal(cancelledElig.eligible, false);
+    assert.ok(cancelledElig.reasons.some((r) => r.toLowerCase().includes('cancelled')));
+
+    await deliveryService.syncAllActiveShipments({ force: true });
+    assert.equal(orderStore[2].orderStatus, OrderStatus.CANCELLED);
   });
 });

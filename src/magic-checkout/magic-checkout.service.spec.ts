@@ -125,7 +125,7 @@ describe('MagicCheckoutService Coupon Apply Contract', () => {
     assert.equal(res.failure_code, 'INVALID_PROMOTION');
   });
 
-  it('hides dedicated user coupons from other shoppers in getPromotions and restricts applyPromotion', async () => {
+  it('shows dedicated user coupons ONLY to the assigned user in getPromotions and restricts applyPromotion', async () => {
     const service = createService(
       [
         {
@@ -178,6 +178,71 @@ describe('MagicCheckoutService Coupon Apply Contract', () => {
     });
     assert.deepEqual(
       vipList.promotions.map((p: any) => p.code),
+      ['ALL10', 'VIPNEELAM'],
+    );
+
+    // Also resolves logged-in customer from snake_case notes (customer_phone / customer_email)
+    const vipOrderService = new MagicCheckoutService(
+      { validateStockForItems: async () => {} } as any,
+      {
+        getKeyId: () => 'rzp_live_test123',
+        createRazorpayOrder: async (amount: number, receipt: string) => ({
+          id: 'order_vip_notes',
+          amount: Math.round(amount * 100),
+          currency: 'INR',
+          key: 'rzp_live_test123',
+          receipt,
+        }),
+        getRazorpayClient: () => ({
+          orders: {
+            fetch: async () => ({
+              id: 'order_vip_notes',
+              amount: 200000,
+              notes: {
+                customer_phone: '+919876543210',
+                customer_email: 'neelam@example.com',
+              },
+            }),
+          },
+        }),
+      } as any,
+      {} as any,
+      {
+        find: () => ({
+          exec: async () => [
+            {
+              _id: 'coupon-public',
+              code: 'ALL10',
+              title: 'Public 10% Off',
+              type: CouponType.PERCENTAGE,
+              value: 10,
+              minimumOrderValue: 500,
+              status: 'Active',
+              isActive: true,
+            },
+            {
+              _id: 'coupon-vip',
+              code: 'VIPNEELAM',
+              title: 'VIP Coupon',
+              type: CouponType.FIXED,
+              value: 250,
+              minimumOrderValue: 1000,
+              status: 'Active',
+              isActive: true,
+              isUserSpecific: true,
+              allowedUserPhones: ['9876543210'],
+              allowedUserEmails: ['neelam@example.com'],
+            },
+          ],
+        }),
+      } as any,
+    );
+    const vipViaOrderNotes = await vipOrderService.getPromotions({
+      order_id: 'rcpt_vip_1',
+      razorpay_order_id: 'order_vip_notes',
+    });
+    assert.deepEqual(
+      vipViaOrderNotes.promotions.map((p: any) => p.code),
       ['ALL10', 'VIPNEELAM'],
     );
 

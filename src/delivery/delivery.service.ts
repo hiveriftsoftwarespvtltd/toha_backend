@@ -659,7 +659,7 @@ export class DeliveryService {
       DeliveryStatus.EXCEPTION,
     ];
 
-    const [activeForwardOrders, activeReverseOrders] = await Promise.all([
+    const [activeForwardOrders, activeReverseOrders, staleCancelledOrders] = await Promise.all([
       this.orderModel
         .find({
           deliveryProvider: 'DELHIVERY',
@@ -678,11 +678,44 @@ export class DeliveryService {
         .sort({ lastReverseTrackingUpdate: 1 })
         .limit(limit)
         .exec(),
+      this.orderModel
+        .find({
+          deliveryStatus: DeliveryStatus.CANCELLED,
+          orderStatus: {
+            $nin: [
+              OrderStatus.CANCELLED,
+              OrderStatus.DELIVERED,
+              OrderStatus.RETURN_REQUESTED,
+              OrderStatus.RETURNED,
+              OrderStatus.REFUNDED,
+            ],
+          },
+        })
+        .limit(limit)
+        .exec(),
     ]);
 
     let forwardUpdated = 0;
     let reverseUpdated = 0;
     const failures: Array<{ orderId: string; type: 'FORWARD' | 'REVERSE'; error: string }> = [];
+
+    for (const staleOrder of staleCancelledOrders || []) {
+      try {
+        staleOrder.orderStatus = OrderStatus.CANCELLED;
+        this.markOrderTimelineCancelled(
+          staleOrder,
+          new Date(),
+          staleOrder.awbNumber
+            ? `Delhivery AWB ${staleOrder.awbNumber} cancelled`
+            : 'Delhivery shipment cancelled',
+        );
+        await staleOrder.save();
+        forwardUpdated += 1;
+      } catch (err: any) {
+        const msg = String(err?.message || 'Cancelled order reconciliation failed');
+        this.logger.warn(`Failed to reconcile cancelled Order #${staleOrder.id}: ${msg}`);
+      }
+    }
 
     for (const order of activeForwardOrders) {
       try {
@@ -2344,7 +2377,14 @@ export class DeliveryService {
       : ['CONFIRMED', 'PROCESSING'];
 
     const normalizedOrderStatus = String(order.orderStatus || '').toUpperCase().trim();
+    const normalizedDeliveryStatus = String(order.deliveryStatus || '').toUpperCase().trim();
     const normalizedPaymentStatus = String(order.paymentStatus || '').toUpperCase().trim();
+
+    if (normalizedDeliveryStatus === DeliveryStatus.CANCELLED) {
+      reasons.push(
+        `Order #${order.id} Delhivery shipment${order.awbNumber ? ` (AWB ${order.awbNumber})` : ''} is cancelled and cannot be re-dispatched.`,
+      );
+    }
 
     if (!allowedStatuses.includes(normalizedOrderStatus)) {
       reasons.push(

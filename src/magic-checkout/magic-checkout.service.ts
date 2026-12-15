@@ -22,6 +22,8 @@ export class MagicCheckoutService {
       subtotalPaise: number;
       payablePaise?: number;
       appliedCouponCode?: string;
+      customerEmail?: string;
+      customerPhone?: string;
       expiresAt: number;
     }
   >();
@@ -85,6 +87,8 @@ export class MagicCheckoutService {
     subtotalPaise: number,
     payablePaise?: number,
     appliedCouponCode?: string,
+    customerEmail?: string,
+    customerPhone?: string,
   ) {
     if (!Number.isFinite(subtotalPaise) || subtotalPaise <= 0) return;
     const now = Date.now();
@@ -102,6 +106,8 @@ export class MagicCheckoutService {
           ? Math.round(payablePaise)
           : Math.round(subtotalPaise),
       appliedCouponCode: String(appliedCouponCode || '').trim().toUpperCase(),
+      customerEmail: String(customerEmail || '').trim(),
+      customerPhone: String(customerPhone || '').trim(),
       expiresAt: now + 60 * 60 * 1000,
     };
     if (orderId) this.recentOrderSubtotals.set(orderId, payload);
@@ -256,6 +262,7 @@ export class MagicCheckoutService {
     body: any,
     orderId?: string,
     fetchedOrder?: any,
+    cachedContext?: { customerEmail?: string; customerPhone?: string } | null,
   ): Promise<{ email: string; phone: string }> {
     let email =
       body?.email ||
@@ -263,14 +270,19 @@ export class MagicCheckoutService {
       body?.customer?.email ||
       fetchedOrder?.customer_details?.email ||
       fetchedOrder?.notes?.customerEmail ||
+      fetchedOrder?.notes?.customer_email ||
+      cachedContext?.customerEmail ||
       '';
     let phone =
       body?.contact ||
       body?.phone ||
+      body?.phone_number ||
       body?.customer_details?.contact ||
       body?.customer?.contact ||
       fetchedOrder?.customer_details?.contact ||
       fetchedOrder?.notes?.customerPhone ||
+      fetchedOrder?.notes?.customer_phone ||
+      cachedContext?.customerPhone ||
       '';
 
     if ((!email || !phone) && orderId && !fetchedOrder) {
@@ -280,11 +292,13 @@ export class MagicCheckoutService {
           email ||
           rzpOrder?.customer_details?.email ||
           rzpOrder?.notes?.customerEmail ||
+          rzpOrder?.notes?.customer_email ||
           '';
         phone =
           phone ||
           rzpOrder?.customer_details?.contact ||
           rzpOrder?.notes?.customerPhone ||
+          rzpOrder?.notes?.customer_phone ||
           '';
       }
     }
@@ -330,9 +344,11 @@ export class MagicCheckoutService {
           (!c.usageLimit || Number(c.usedCount || 0) < Number(c.usageLimit)),
       );
 
+      // Show user-specific coupons ONLY to the assigned user (when their phone/email matches)
+      // and keep them hidden from everyone else.
       const hasRestrictedCoupons = validCoupons.some((c) => isCouponUserRestricted(c));
       const identity = hasRestrictedCoupons
-        ? await this.resolveCustomerIdentity(body, orderId, fetchedOrder)
+        ? await this.resolveCustomerIdentity(body, orderId, fetchedOrder, cachedContext)
         : { email: '', phone: '' };
 
       const visibleCoupons = validCoupons.filter(
@@ -446,7 +462,12 @@ export class MagicCheckoutService {
     }
 
     if (isCouponUserRestricted(coupon)) {
-      const identity = await this.resolveCustomerIdentity(body, orderId, fetchedOrder);
+      const identity = await this.resolveCustomerIdentity(
+        body,
+        orderId,
+        fetchedOrder,
+        cachedContext,
+      );
       const eligibility = evaluateCouponEligibilityForUser(coupon, identity);
       if (!eligibility.eligible) {
         return {
@@ -537,12 +558,20 @@ export class MagicCheckoutService {
       Math.round((Number(payload.amount) || 0) * 100);
     const cachedPayablePaise = Math.round((Number(payload.amount) || 0) * 100);
     const appliedCouponCode = String(payload.notes?.couponCode || '').trim().toUpperCase();
+    const customerEmail = String(
+      payload.notes?.customer_email || payload.notes?.customerEmail || '',
+    ).trim();
+    const customerPhone = String(
+      payload.notes?.customer_phone || payload.notes?.customerPhone || '',
+    ).trim();
     this.recordOrderSubtotal(
       createdOrderId,
       receipt,
       cachedSubtotalPaise,
       cachedPayablePaise,
       appliedCouponCode,
+      customerEmail,
+      customerPhone,
     );
 
     return orderResult;
