@@ -29,6 +29,22 @@ export class CartController {
     return { success: true, message: 'Item added to bag!', data };
   }
 
+  @Patch('items/:productId/size')
+  @ApiOperation({ summary: 'Update cart item size with stock validation and duplicate merge' })
+  async updateSize(
+    @CurrentUser() user: UserDocument,
+    @Param('productId') productId: string,
+    @Body() body: { oldSize: string; newSize: string },
+  ) {
+    const data = await this.cartService.updateItemSize(
+      user._id.toString(),
+      productId,
+      body.oldSize,
+      body.newSize,
+    );
+    return { success: true, message: `Size updated to ${body.newSize}`, data };
+  }
+
   @Patch('items/:productId')
   @ApiOperation({ summary: 'Update cart item quantity (+1 / -1)' })
   async updateQuantity(

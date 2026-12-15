@@ -142,6 +142,94 @@ export class CartService {
     return await this.calculateCartSummary(cart);
   }
 
+  private resolveCanonicalSize(product: ProductDocument, requestedSize: string): string {
+    const targetNorm = this.normalizeSizeKey(requestedSize);
+    if (Array.isArray(product.sizeVariants)) {
+      const matchedVar = product.sizeVariants.find(
+        (v: any) => this.normalizeSizeKey(v.size) === targetNorm,
+      );
+      if (matchedVar?.size) return String(matchedVar.size);
+    }
+    if (Array.isArray(product.sizes)) {
+      const matchedSz = product.sizes.find(
+        (s) => this.normalizeSizeKey(s) === targetNorm,
+      );
+      if (matchedSz) return String(matchedSz);
+    }
+    return String(requestedSize || '').trim();
+  }
+
+  async updateItemSize(
+    userId: string,
+    productId: string,
+    oldSize: string,
+    newSize: string,
+  ) {
+    const cleanNewSize = String(newSize || '').trim();
+    if (!cleanNewSize) {
+      throw new BadRequestException('New size is required.');
+    }
+
+    const cart = await this.cartModel.findOne({ user: userId }).exec();
+    if (!cart) throw new NotFoundException('Cart not found');
+
+    const oldIndex = cart.items.findIndex(
+      (i) =>
+        i.productId === productId &&
+        this.normalizeSizeKey(i.size) === this.normalizeSizeKey(oldSize),
+    );
+    if (oldIndex === -1) {
+      throw new NotFoundException(`Item not found in bag for size "${oldSize}".`);
+    }
+
+    if (this.normalizeSizeKey(oldSize) === this.normalizeSizeKey(cleanNewSize)) {
+      return await this.calculateCartSummary(cart);
+    }
+
+    const product = await this.productModel.findOne({ id: productId }).exec();
+    if (!product) {
+      throw new NotFoundException(`Product #${productId} not found`);
+    }
+
+    const canonicalNewSize = this.resolveCanonicalSize(product, cleanNewSize);
+    const availableStock = this.getAvailableStockForSize(product, canonicalNewSize);
+    if (availableStock <= 0) {
+      throw new BadRequestException(
+        `Sorry, size "${canonicalNewSize}" of "${product.name}" is out of stock.`,
+      );
+    }
+
+    const existingTargetIndex = cart.items.findIndex(
+      (i, idx) =>
+        idx !== oldIndex &&
+        i.productId === productId &&
+        this.normalizeSizeKey(i.size) === this.normalizeSizeKey(canonicalNewSize),
+    );
+
+    const movingQty = Number(cart.items[oldIndex].qty || 1);
+    const targetExistingQty =
+      existingTargetIndex > -1 ? Number(cart.items[existingTargetIndex].qty || 0) : 0;
+    const totalNeededQty = movingQty + targetExistingQty;
+
+    if (totalNeededQty > availableStock) {
+      throw new BadRequestException(
+        existingTargetIndex > -1
+          ? `Only ${availableStock} unit(s) available in size "${canonicalNewSize}" (you already have ${targetExistingQty} in bag).`
+          : `Only ${availableStock} unit(s) available in size "${canonicalNewSize}".`,
+      );
+    }
+
+    if (existingTargetIndex > -1) {
+      cart.items[existingTargetIndex].qty = totalNeededQty;
+      cart.items.splice(oldIndex, 1);
+    } else {
+      cart.items[oldIndex].size = canonicalNewSize;
+    }
+
+    await cart.save();
+    return await this.calculateCartSummary(cart);
+  }
+
   async removeItem(userId: string, productId: string, size: string) {
     const cart = await this.cartModel.findOne({ user: userId }).exec();
     if (!cart) throw new NotFoundException('Cart not found');
@@ -234,7 +322,9 @@ export class CartService {
     const baseLineInputs = validItems.map((item) => {
       let unitPrice = item.product.price;
       if (Array.isArray(item.product.sizeVariants) && item.product.sizeVariants.length > 0) {
-        const matched = item.product.sizeVariants.find((v: any) => v.size === item.size);
+        const matched = item.product.sizeVariants.find(
+          (v: any) => this.normalizeSizeKey(v.size) === this.normalizeSizeKey(item.size),
+        );
         if (matched && matched.price) {
           unitPrice = matched.price;
         }
