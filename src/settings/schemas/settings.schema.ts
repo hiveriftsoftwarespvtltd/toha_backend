@@ -52,6 +52,9 @@ export class StoreSettings {
 
   @Prop({ type: [String], default: [] })
   customSizes: string[];
+
+  @Prop({ type: Object, default: {} })
+  customSizeAges: Record<string, string>;
 }
 
 export const StoreSettingsSchema = SchemaFactory.createForClass(StoreSettings);

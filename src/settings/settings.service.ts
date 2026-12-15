@@ -22,6 +22,9 @@ export class SettingsService {
       settings = new this.settingsModel(fields);
     } else {
       Object.assign(settings, fields);
+      if (fields.customSizeAges !== undefined) {
+        settings.markModified('customSizeAges');
+      }
     }
     return await settings.save();
   }
