@@ -46,7 +46,7 @@ const OrderTimelineSchema = SchemaFactory.createForClass(OrderTimeline);
 
 @Schema({ _id: false })
 export class OrderCourier {
-  @Prop({ default: 'BlueDart / Delhivery' })
+  @Prop({ default: 'Delhivery B2C' })
   name: string;
 
   @Prop({ default: '' })
@@ -151,7 +151,7 @@ export class Order {
   @Prop({ type: [OrderTimelineSchema], default: [] })
   timeline: OrderTimeline[];
 
-  @Prop({ type: OrderCourierSchema, default: () => ({ name: 'BlueDart Express', trackingNumber: '' }) })
+  @Prop({ type: OrderCourierSchema, default: () => ({ name: 'Delhivery B2C', trackingNumber: '' }) })
   courier: OrderCourier;
 
   @Prop({ default: '' })

@@ -44,6 +44,18 @@ export class Coupon {
 
   @Prop({ type: Date, default: null })
   expiryDate: Date;
+
+  @Prop({ default: false, index: true })
+  isUserSpecific: boolean;
+
+  @Prop({ type: [String], default: [] })
+  allowedUserEmails: string[];
+
+  @Prop({ type: [String], default: [] })
+  allowedUserPhones: string[];
+
+  @Prop({ default: '', trim: true })
+  assignedUserName: string;
 }
 
 export const CouponSchema = SchemaFactory.createForClass(Coupon);

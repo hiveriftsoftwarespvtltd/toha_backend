@@ -70,9 +70,9 @@ export class AuthService {
 
   async adminLogin(loginDto: LoginDto) {
     const email = (loginDto.email || '').trim().toLowerCase();
-    const envAdminEmail = (this.configService.get<string>('ADMIN_EMAIL') || 'admin@tohaykids.com').trim().toLowerCase();
+    const envAdminEmail = (this.configService.get<string>('ADMIN_EMAIL') || 'info@tohaykids.com').trim().toLowerCase();
     const envAdminPassword = this.configService.get<string>('ADMIN_PASSWORD') || '123456';
-    const defaultAdminEmail = 'admin@tohaykids.com';
+    const defaultAdminEmail = 'info@tohaykids.com';
     const defaultAdminPassword = 'AdminPassword123!';
 
     let user = await this.userModel.findOne({ email }).exec();

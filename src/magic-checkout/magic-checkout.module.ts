@@ -5,6 +5,7 @@ import { MagicCheckoutService } from './magic-checkout.service';
 import { Order, OrderSchema } from '../orders/schemas/order.schema';
 import { Coupon, CouponSchema } from '../coupons/schemas/coupon.schema';
 import { Payment, PaymentSchema } from '../payments/schemas/payment.schema';
+import { StoreSettings, StoreSettingsSchema } from '../settings/schemas/settings.schema';
 import { OrdersModule } from '../orders/orders.module';
 import { PaymentsModule } from '../payments/payments.module';
 
@@ -14,6 +15,7 @@ import { PaymentsModule } from '../payments/payments.module';
       { name: Order.name, schema: OrderSchema },
       { name: Coupon.name, schema: CouponSchema },
       { name: Payment.name, schema: PaymentSchema },
+      { name: StoreSettings.name, schema: StoreSettingsSchema },
     ]),
     OrdersModule,
     PaymentsModule,

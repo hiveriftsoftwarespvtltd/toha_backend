@@ -228,7 +228,7 @@ describe('Delhivery B2C Shipping Integration', () => {
         { status: 'Shipped', date: 'Pending', completed: false, note: '' },
         { status: 'Delivered', date: 'Pending', completed: false, note: '' },
       ],
-      courier: { name: 'BlueDart Express', trackingNumber: 'AWB000111' },
+      courier: { name: 'Delhivery B2C', trackingNumber: '' },
       createdAt: new Date('2026-12-01T10:00:00Z'),
     });
 

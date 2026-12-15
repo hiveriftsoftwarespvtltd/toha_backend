@@ -21,8 +21,13 @@ export class CouponsController {
 
   @Post('validate')
   @ApiOperation({ summary: 'Validate coupon code against cart total' })
-  async validate(@Body() body: { code: string; cartTotal?: number }) {
-    const data = await this.couponsService.validateCoupon(body.code, body.cartTotal || 0);
+  async validate(
+    @Body() body: { code: string; cartTotal?: number; userEmail?: string; userPhone?: string },
+  ) {
+    const data = await this.couponsService.validateCoupon(body.code, body.cartTotal || 0, {
+      email: body.userEmail,
+      phone: body.userPhone,
+    });
     return { success: true, message: data.message, data };
   }
 

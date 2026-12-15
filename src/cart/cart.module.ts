@@ -6,6 +6,7 @@ import { Cart, CartSchema } from './schemas/cart.schema';
 import { Product, ProductSchema } from '../products/schemas/product.schema';
 import { Coupon, CouponSchema } from '../coupons/schemas/coupon.schema';
 import { StoreSettings, StoreSettingsSchema } from '../settings/schemas/settings.schema';
+import { User, UserSchema } from '../users/schemas/user.schema';
 
 @Module({
   imports: [
@@ -14,6 +15,7 @@ import { StoreSettings, StoreSettingsSchema } from '../settings/schemas/settings
       { name: Product.name, schema: ProductSchema },
       { name: Coupon.name, schema: CouponSchema },
       { name: StoreSettings.name, schema: StoreSettingsSchema },
+      { name: User.name, schema: UserSchema },
     ]),
   ],
   controllers: [CartController],

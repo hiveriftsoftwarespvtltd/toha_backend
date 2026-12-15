@@ -255,9 +255,9 @@ export class OrdersService {
 
     subtotal = pricing.subtotal;
     const discount = Math.min(subtotal, Math.max(0, Number(createOrderDto.discount) || 0));
-    const shipping = 0; // Delivery charge is automatically included in product pricing
+    const shipping = pricing.shippingFee;
     const tax = createOrderDto.tax ?? Math.round((subtotal - discount) * 0.05);
-    const totalAmount = Math.max(0, subtotal - discount);
+    const totalAmount = Math.max(0, subtotal - discount + shipping);
 
     const orderId = `TK${Math.floor(10000 + Math.random() * 90000)}`;
     const isRazorpay = (createOrderDto.paymentMethod || '').toUpperCase().includes('RAZORPAY') || (createOrderDto.paymentMethod || '').toUpperCase().includes('CARD') || (createOrderDto.paymentMethod || '').toUpperCase().includes('UPI');
@@ -293,7 +293,7 @@ export class OrdersService {
       orderStatus: OrderStatus.PROCESSING,
       shippingAddress: createOrderDto.shippingAddress,
       timeline,
-      courier: { name: 'BlueDart Express', trackingNumber: `AWB${Math.floor(100000 + Math.random() * 900000)}` },
+      courier: { name: 'Delhivery B2C', trackingNumber: '' },
       razorpayOrderId: createOrderDto.razorpayOrderId || '',
       razorpayPaymentId: createOrderDto.razorpayPaymentId || '',
     });
@@ -408,11 +408,29 @@ export class OrdersService {
     const maskedPhone =
       rawPhone.length >= 4 ? `******${rawPhone.slice(-4)}` : '';
 
+    const settings = await this.settingsModel.findOne().lean().exec();
+    const rawPan = String(settings?.pan || 'AXXPK4042L').trim().toUpperCase();
+    const maskedPan =
+      rawPan.length > 4
+        ? `${'X'.repeat(rawPan.length - 4)}${rawPan.slice(-4)}`
+        : rawPan;
+
     return {
       id: order.id,
       orderNumber: order.id,
       customerName: order.customerName,
       customerPhone: maskedPhone,
+      seller: {
+        name: settings?.storeName || 'Tohay Kids Festive Wear',
+        legalEntityName: settings?.legalEntityName || 'Tohay Kids',
+        address:
+          settings?.address ||
+          '7-KHA-9 Jaipur Jawahar Nagar Sector 7 behind old Antra Hospital, Jaipur, Rajasthan, India 302004',
+        pan: maskedPan,
+        gstin: settings?.gstin || '08AXXPK4042L1ZU',
+        email: settings?.contactEmail || 'info@tohaykids.com',
+        phone: settings?.supportPhone || '+91 92618 74142',
+      },
       status: order.orderStatus,
       orderStatus: order.orderStatus,
       paymentStatus: order.paymentStatus,

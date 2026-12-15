@@ -380,7 +380,7 @@ export class IndiSellService implements OnModuleInit {
 
     const isDashboardPricing = (data as any)?.pricingContract === 'indisell-v1';
 
-    const freeShippingThresholdMinor = 1499 * 100;
+    const freeShippingThresholdMinor = 1500 * 100;
     const legacyShippingMinor = subtotalMinor >= freeShippingThresholdMinor ? 0 : 99 * 100;
 
     let discountMinor = 0;

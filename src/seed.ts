@@ -1478,7 +1478,7 @@ async function bootstrap() {
   const settingsModel = app.get<Model<StoreSettingsDocument>>(getModelToken(StoreSettings.name));
 
   // 1. Seed Admin User
-  const adminEmail = 'admin@tohaykids.com';
+  const adminEmail = 'info@tohaykids.com';
   let admin = await userModel.findOne({ email: adminEmail }).exec();
   if (!admin) {
     const passwordHash = await bcrypt.hash('AdminPassword123!', 10);
@@ -1555,7 +1555,7 @@ async function bootstrap() {
   if (!existingSettings) {
     const settings = new settingsModel({
       storeName: 'Tohay Kids Festive Wear',
-      contactEmail: 'admin@tohaykids.com',
+      contactEmail: 'info@tohaykids.com',
       supportPhone: '+91 98765 43210',
       currencySymbol: '₹',
       currencyCode: 'INR',

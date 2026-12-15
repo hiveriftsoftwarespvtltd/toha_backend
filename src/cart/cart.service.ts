@@ -1,12 +1,17 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Cart, CartDocument } from './schemas/cart.schema';
 import { Product, ProductDocument } from '../products/schemas/product.schema';
 import { Coupon, CouponDocument } from '../coupons/schemas/coupon.schema';
 import { StoreSettings, StoreSettingsDocument } from '../settings/schemas/settings.schema';
+import { User, UserDocument } from '../users/schemas/user.schema';
 import { CouponType } from '../common/enums';
 import { calculateDeliveryInclusivePricing } from '../common/utils/pricing.util';
+import {
+  evaluateCouponEligibilityForUser,
+  isCouponUserRestricted,
+} from '../coupons/coupon-eligibility.util';
 
 @Injectable()
 export class CartService {
@@ -15,6 +20,7 @@ export class CartService {
     @InjectModel(Product.name) private productModel: Model<ProductDocument>,
     @InjectModel(Coupon.name) private couponModel: Model<CouponDocument>,
     @InjectModel(StoreSettings.name) private settingsModel: Model<StoreSettingsDocument>,
+    @Optional() @InjectModel(User.name) private userModel?: Model<UserDocument>,
   ) { }
 
   async getCart(userId: string) {
@@ -261,7 +267,8 @@ export class CartService {
     // 1. Search in DB coupons collection (case-insensitive)
     const coupon = await this.couponModel.findOne({
       code: new RegExp(`^${cleanCode}$`, 'i'),
-      isActive: true,
+      isActive: { $ne: false },
+      status: { $ne: 'Inactive' },
     }).exec();
 
     if (!coupon) {
@@ -270,6 +277,21 @@ export class CartService {
 
     if (coupon.expiryDate && new Date(coupon.expiryDate) < new Date()) {
       throw new BadRequestException('This coupon code has expired');
+    }
+
+    if (coupon.usageLimit && Number(coupon.usedCount || 0) >= Number(coupon.usageLimit)) {
+      throw new BadRequestException('This coupon usage limit has been reached');
+    }
+
+    if (isCouponUserRestricted(coupon)) {
+      const user = this.userModel ? await this.userModel.findById(userId).exec() : null;
+      const eligibility = evaluateCouponEligibilityForUser(coupon, {
+        email: user?.email,
+        phone: user?.phone,
+      });
+      if (!eligibility.eligible) {
+        throw new BadRequestException(eligibility.reason);
+      }
     }
 
     const isFixed = coupon.type === CouponType.FIXED || coupon.type === ('FIXED' as any) || (coupon as any).discountType === 'Fixed Amount';
@@ -356,8 +378,8 @@ export class CartService {
       discountAmount = Math.round((subtotal * dVal) / 100);
     }
 
-    const shippingFee = 0;
-    const total = Math.max(0, subtotal - discountAmount);
+    const shippingFee = pricing.shippingFee;
+    const total = Math.max(0, subtotal - discountAmount + shippingFee);
     const totalItems = validItems.reduce((sum, item) => sum + item.qty, 0);
 
     return {

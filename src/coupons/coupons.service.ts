@@ -3,6 +3,12 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Coupon, CouponDocument } from './schemas/coupon.schema';
 import { CouponType } from '../common/enums';
+import {
+  CustomerIdentityInput,
+  evaluateCouponEligibilityForUser,
+  parseAllowedEmails,
+  parseAllowedPhones,
+} from './coupon-eligibility.util';
 
 @Injectable()
 export class CouponsService {
@@ -30,7 +36,21 @@ export class CouponsService {
 
     const val = Number(data.value ?? data.discountValue ?? 0);
     const minOrder = Number(data.minimumOrderValue ?? data.minOrderValue ?? 0);
+    const maxDiscount = Number(data.maximumDiscount ?? data.maxDiscount ?? 0);
     const limit = Number(data.usageLimit ?? 1000);
+    const allowedUserEmails =
+      data.isUserSpecific === false ? [] : parseAllowedEmails(data.allowedUserEmails);
+    const allowedUserPhones =
+      data.isUserSpecific === false ? [] : parseAllowedPhones(data.allowedUserPhones);
+    const isUserSpecific =
+      data.isUserSpecific === false
+        ? false
+        : Boolean(data.isUserSpecific) ||
+          allowedUserEmails.length > 0 ||
+          allowedUserPhones.length > 0;
+    const assignedUserName = isUserSpecific
+      ? String(data.assignedUserName || '').trim()
+      : '';
 
     const created = new this.couponModel({
       id: `coup-${Date.now()}`,
@@ -42,11 +62,16 @@ export class CouponsService {
       discountValue: val,
       minimumOrderValue: minOrder,
       minOrderValue: minOrder,
+      maximumDiscount: Number.isFinite(maxDiscount) ? Math.max(0, maxDiscount) : 0,
       usageLimit: limit,
       usedCount: data.usedCount || 0,
       status: data.status || 'Active',
       isActive: data.isActive !== false,
       expiryDate: data.expiryDate ? new Date(data.expiryDate) : null,
+      isUserSpecific,
+      allowedUserEmails,
+      allowedUserPhones,
+      assignedUserName,
     });
     return await created.save();
   }
@@ -65,6 +90,7 @@ export class CouponsService {
 
     const val = data.value ?? data.discountValue;
     const minOrder = data.minimumOrderValue ?? data.minOrderValue;
+    const maxDiscount = data.maximumDiscount ?? data.maxDiscount;
 
     const updatePayload: any = { ...data };
     if (type) {
@@ -78,6 +104,33 @@ export class CouponsService {
     if (minOrder !== undefined) {
       updatePayload.minimumOrderValue = Number(minOrder);
       updatePayload.minOrderValue = Number(minOrder);
+    }
+    if (maxDiscount !== undefined) {
+      const parsedMax = Number(maxDiscount);
+      updatePayload.maximumDiscount = Number.isFinite(parsedMax) ? Math.max(0, parsedMax) : 0;
+    }
+    if (data.isUserSpecific === false) {
+      updatePayload.isUserSpecific = false;
+      updatePayload.allowedUserEmails = [];
+      updatePayload.allowedUserPhones = [];
+      updatePayload.assignedUserName = '';
+    } else if (
+      data.isUserSpecific !== undefined ||
+      data.allowedUserEmails !== undefined ||
+      data.allowedUserPhones !== undefined ||
+      data.assignedUserName !== undefined
+    ) {
+      const normalizedEmails = parseAllowedEmails(data.allowedUserEmails);
+      const normalizedPhones = parseAllowedPhones(data.allowedUserPhones);
+      updatePayload.allowedUserEmails = normalizedEmails;
+      updatePayload.allowedUserPhones = normalizedPhones;
+      updatePayload.isUserSpecific =
+        Boolean(data.isUserSpecific) ||
+        normalizedEmails.length > 0 ||
+        normalizedPhones.length > 0;
+      if (data.assignedUserName !== undefined) {
+        updatePayload.assignedUserName = String(data.assignedUserName || '').trim();
+      }
     }
 
     const updated = await this.couponModel.findOneAndUpdate({ $or: filterConditions }, updatePayload, { new: true }).exec();
@@ -99,9 +152,11 @@ export class CouponsService {
     return { id: deleted?.id || id };
   }
 
-  async validateCoupon(code: string, cartTotal: number) {
-    const cleanCode = code.trim().toUpperCase();
-    const coupon = await this.couponModel.findOne({ code: cleanCode, isActive: true }).exec();
+  async validateCoupon(code: string, cartTotal: number, identity?: CustomerIdentityInput) {
+    const cleanCode = String(code || '').trim().toUpperCase();
+    const coupon = await this.couponModel
+      .findOne({ code: cleanCode, isActive: { $ne: false }, status: { $ne: 'Inactive' } })
+      .exec();
 
     if (!coupon) {
       throw new BadRequestException('Invalid or expired coupon code');
@@ -109,6 +164,15 @@ export class CouponsService {
 
     if (coupon.expiryDate && new Date(coupon.expiryDate) < new Date()) {
       throw new BadRequestException('This coupon code has expired');
+    }
+
+    if (coupon.usageLimit && Number(coupon.usedCount || 0) >= Number(coupon.usageLimit)) {
+      throw new BadRequestException('This coupon usage limit has been reached');
+    }
+
+    const eligibility = evaluateCouponEligibilityForUser(coupon, identity);
+    if (!eligibility.eligible) {
+      throw new BadRequestException(eligibility.reason);
     }
 
     if (cartTotal < coupon.minimumOrderValue) {

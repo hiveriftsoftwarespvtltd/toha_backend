@@ -27,7 +27,7 @@ export interface DeliveryInclusivePricingResult {
   standardShippingFee: number;
 }
 
-const DEFAULT_FREE_SHIPPING_THRESHOLD = 1499;
+const DEFAULT_FREE_SHIPPING_THRESHOLD = 1500;
 const DEFAULT_STANDARD_SHIPPING_FEE = 99;
 
 export function calculateDeliveryInclusivePricing(
@@ -57,42 +57,27 @@ export function calculateDeliveryInclusivePricing(
 
   const baseSubtotal = normalized.reduce((sum, item) => sum + item.baseLineTotal, 0);
 
-  // Reuse existing per-order shipping threshold rule
-  const includedDeliveryCharge =
+  // Separate shipping charge applied strictly below the free-shipping threshold (₹1,500+ FREE)
+  const shippingFee =
     baseSubtotal > 0 && baseSubtotal < freeShippingThreshold ? standardShippingFee : 0;
 
-  let remainingDelivery = includedDeliveryCharge;
-  const pricedItems: PricedLineResult[] = normalized.map((item, idx) => {
-    let deliveryShare = 0;
-    if (includedDeliveryCharge > 0 && baseSubtotal > 0) {
-      if (idx === normalized.length - 1) {
-        deliveryShare = remainingDelivery;
-      } else {
-        deliveryShare = Math.round((includedDeliveryCharge * item.baseLineTotal) / baseSubtotal);
-        deliveryShare = Math.min(deliveryShare, remainingDelivery);
-        remainingDelivery -= deliveryShare;
-      }
-    }
-    const effectiveLineTotal = item.baseLineTotal + deliveryShare;
-    const effectiveUnitPrice = Number((effectiveLineTotal / item.qty).toFixed(2));
-    return {
-      baseUnitPrice: item.baseUnitPrice,
-      baseLineTotal: item.baseLineTotal,
-      deliveryShare,
-      effectiveUnitPrice,
-      effectiveLineTotal,
-      qty: item.qty,
-    };
-  });
+  const pricedItems: PricedLineResult[] = normalized.map((item) => ({
+    baseUnitPrice: item.baseUnitPrice,
+    baseLineTotal: item.baseLineTotal,
+    deliveryShare: 0,
+    effectiveUnitPrice: item.baseUnitPrice,
+    effectiveLineTotal: item.baseLineTotal,
+    qty: item.qty,
+  }));
 
-  const subtotal = baseSubtotal + includedDeliveryCharge;
+  const subtotal = baseSubtotal;
 
   return {
     items: pricedItems,
     baseSubtotal,
-    includedDeliveryCharge,
+    includedDeliveryCharge: 0,
     subtotal,
-    shippingFee: 0,
+    shippingFee,
     freeShippingThreshold,
     standardShippingFee,
   };

@@ -5,10 +5,12 @@ import {
   Body,
   Param,
   Req,
+  Res,
   Headers,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { MagicCheckoutService } from './magic-checkout.service';
 import { PaymentsService } from '../payments/payments.service';
 
@@ -61,9 +63,12 @@ export class MagicCheckoutController {
    * Method: POST
    */
   @Post('coupons/apply')
-  @HttpCode(HttpStatus.OK)
-  async applyPromotion(@Body() body: any) {
-    return await this.magicCheckoutService.applyPromotion(body);
+  async applyPromotion(@Body() body: any, @Res() res: Response) {
+    const result = await this.magicCheckoutService.applyPromotion(body);
+    if ((result as any)?.failure_code) {
+      return res.status(HttpStatus.BAD_REQUEST).json(result);
+    }
+    return res.status(HttpStatus.OK).json(result);
   }
 
   /**

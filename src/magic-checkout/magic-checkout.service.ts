@@ -1,12 +1,17 @@
-import { Injectable, BadRequestException, Logger } from '@nestjs/common';
+import { Injectable, BadRequestException, Logger, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { Order, OrderDocument } from '../orders/schemas/order.schema';
 import { Coupon, CouponDocument } from '../coupons/schemas/coupon.schema';
+import { StoreSettings, StoreSettingsDocument } from '../settings/schemas/settings.schema';
 import { OrdersService } from '../orders/orders.service';
 import { PaymentsService } from '../payments/payments.service';
 import { PaymentStatus, CouponType } from '../common/enums';
 import { isMockRazorpayConfig, verifyRazorpaySignature } from '../payments/razorpay.helper';
+import {
+  evaluateCouponEligibilityForUser,
+  isCouponUserRestricted,
+} from '../coupons/coupon-eligibility.util';
 
 @Injectable()
 export class MagicCheckoutService {
@@ -17,32 +22,78 @@ export class MagicCheckoutService {
     private paymentsService: PaymentsService,
     @InjectModel(Order.name) private orderModel: Model<OrderDocument>,
     @InjectModel(Coupon.name) private couponModel: Model<CouponDocument>,
+    @Optional() @InjectModel(StoreSettings.name) private settingsModel?: Model<StoreSettingsDocument>,
   ) { }
+
+  private async getShippingRules(): Promise<{
+    freeShippingThreshold: number;
+    standardShippingFee: number;
+  }> {
+    let settings: any = null;
+    try {
+      if (this.settingsModel) {
+        settings = await this.settingsModel.findOne().lean().exec();
+      }
+    } catch (err: any) {
+      this.logger.warn(`Could not load StoreSettings for shipping rules: ${err?.message || err}`);
+    }
+
+    const freeShippingThreshold =
+      settings?.freeShippingThreshold !== undefined &&
+      settings?.freeShippingThreshold !== null &&
+      Number.isFinite(Number(settings.freeShippingThreshold))
+        ? Math.max(0, Number(settings.freeShippingThreshold))
+        : 1500;
+
+    const standardShippingFee =
+      settings?.standardShippingFee !== undefined &&
+      settings?.standardShippingFee !== null &&
+      Number.isFinite(Number(settings.standardShippingFee))
+        ? Math.max(0, Number(settings.standardShippingFee))
+        : 99;
+
+    return { freeShippingThreshold, standardShippingFee };
+  }
 
   /**
    * 1. Shipping Serviceability API
    * Called by Razorpay Magic Checkout when a customer inputs or selects an address.
-   * Evaluates address against Tohay Kids shipping rules (Free above ₹1,499, else ₹99).
+   * Evaluates address & order subtotal against StoreSettings shipping rules (Free at ₹1,500+, else ₹99).
    */
   async calculateShipping(body: any) {
     this.logger.log(`Magic Checkout Shipping calculation requested: ${JSON.stringify(body)}`);
     const addresses = Array.isArray(body?.addresses) ? body.addresses : [];
-    const orderId = body?.order_id || '';
+    const orderId = String(body?.order_id || '').trim();
 
-    let cartTotalInPaise = 0;
-    const rzpClient = this.paymentsService.getRazorpayClient();
-    if (orderId && rzpClient && !isMockRazorpayConfig(this.paymentsService.getKeyId())) {
-      try {
-        const rzpOrder = await rzpClient.orders.fetch(orderId);
-        cartTotalInPaise = Number(rzpOrder?.amount) || 0;
-      } catch (err: any) {
-        this.logger.warn(`Could not fetch order ${orderId} from Razorpay: ${err?.message}`);
+    const { freeShippingThreshold, standardShippingFee } = await this.getShippingRules();
+    const thresholdPaise = Math.round(freeShippingThreshold * 100);
+
+    let cartSubtotalInPaise =
+      Number(body?.cart?.cart_total) ||
+      Number(body?.amount) ||
+      0;
+
+    if (orderId) {
+      const rzpOrder = await this.fetchRazorpayOrderSafe(orderId);
+      if (rzpOrder) {
+        const fromNotes = Number(rzpOrder?.notes?.cart_subtotal_paise) || 0;
+        const fromOrder =
+          Number(rzpOrder?.line_items_total) ||
+          Number(rzpOrder?.amount) ||
+          0;
+        if (fromNotes > 0) {
+          cartSubtotalInPaise = fromNotes;
+        } else if (fromOrder > 0 && cartSubtotalInPaise <= 0) {
+          cartSubtotalInPaise = fromOrder;
+        }
       }
     }
 
-    // Delivery charges are already automatically included in product pricing,
-    // so Magic Checkout must not add a separate shipping charge.
-    const shippingChargeInPaise = 0;
+    const shippingChargeInPaise =
+      cartSubtotalInPaise > 0 && cartSubtotalInPaise < thresholdPaise
+        ? Math.round(standardShippingFee * 100)
+        : 0;
+    const isFreeShipping = shippingChargeInPaise === 0;
 
     const evaluatedAddresses = addresses.map((addr: any, index: number) => {
       const rawPin = String(addr.zipcode || '').trim();
@@ -61,14 +112,18 @@ export class MagicCheckoutService {
           ? [
             {
               id: 'standard_delivery',
-              name: 'Express Delivery (Included)',
-              description: 'Delivery in 2-4 business days across India',
+              name: isFreeShipping ? 'Express Delivery' : 'Standard Delivery',
+              description: isFreeShipping
+                ? `Free Express Delivery on ₹${freeShippingThreshold.toLocaleString('en-IN')}+ orders (2-4 business days)`
+                : `Free delivery on orders ₹${freeShippingThreshold.toLocaleString('en-IN')}+ (2-4 business days)`,
               serviceable: true,
               shipping_fee: shippingChargeInPaise,
               cod: false,
               cod_fee: 0,
               charge: shippingChargeInPaise,
-              summary: 'Delivery in 2-4 business days across India',
+              summary: isFreeShipping
+                ? 'Free Express Delivery across India'
+                : `Standard Delivery ₹${standardShippingFee} (Free at ₹${freeShippingThreshold.toLocaleString('en-IN')}+)`,
             },
           ]
           : [],
@@ -84,6 +139,65 @@ export class MagicCheckoutService {
    * 2. Get Promotions API
    * Returns active coupons from Tohay Kids MongoDB to display inside Razorpay Magic Checkout.
    */
+  private async fetchRazorpayOrderSafe(orderId: string): Promise<any | null> {
+    if (!orderId) return null;
+    const rzpClient = this.paymentsService.getRazorpayClient();
+    if (!rzpClient || isMockRazorpayConfig(this.paymentsService.getKeyId())) {
+      return null;
+    }
+    try {
+      return await rzpClient.orders.fetch(orderId);
+    } catch (err: any) {
+      this.logger.warn(
+        `Could not fetch Razorpay order ${orderId}: ${err?.message || err}`,
+      );
+      return null;
+    }
+  }
+
+  private async resolveCustomerIdentity(
+    body: any,
+    orderId?: string,
+    fetchedOrder?: any,
+  ): Promise<{ email: string; phone: string }> {
+    let email =
+      body?.email ||
+      body?.customer_details?.email ||
+      body?.customer?.email ||
+      fetchedOrder?.customer_details?.email ||
+      fetchedOrder?.notes?.customerEmail ||
+      '';
+    let phone =
+      body?.contact ||
+      body?.phone ||
+      body?.customer_details?.contact ||
+      body?.customer?.contact ||
+      fetchedOrder?.customer_details?.contact ||
+      fetchedOrder?.notes?.customerPhone ||
+      '';
+
+    if ((!email || !phone) && orderId && !fetchedOrder) {
+      const rzpOrder = await this.fetchRazorpayOrderSafe(orderId);
+      if (rzpOrder) {
+        email =
+          email ||
+          rzpOrder?.customer_details?.email ||
+          rzpOrder?.notes?.customerEmail ||
+          '';
+        phone =
+          phone ||
+          rzpOrder?.customer_details?.contact ||
+          rzpOrder?.notes?.customerPhone ||
+          '';
+      }
+    }
+
+    return {
+      email: String(email || '').trim(),
+      phone: String(phone || '').trim(),
+    };
+  }
+
   async getPromotions(body: any) {
     this.logger.log(`Magic Checkout Get Promotions requested: ${JSON.stringify(body)}`);
     try {
@@ -96,10 +210,21 @@ export class MagicCheckoutService {
         .exec();
 
       const validCoupons = coupons.filter(
-        (c) => !c.expiryDate || new Date(c.expiryDate) >= now,
+        (c) =>
+          (!c.expiryDate || new Date(c.expiryDate) >= now) &&
+          (!c.usageLimit || Number(c.usedCount || 0) < Number(c.usageLimit)),
       );
 
-      const promotions = validCoupons.map((c) => {
+      const hasRestrictedCoupons = validCoupons.some((c) => isCouponUserRestricted(c));
+      const identity = hasRestrictedCoupons
+        ? await this.resolveCustomerIdentity(body, String(body?.order_id || '').trim())
+        : { email: '', phone: '' };
+
+      const visibleCoupons = validCoupons.filter(
+        (c) => evaluateCouponEligibilityForUser(c, identity).eligible,
+      );
+
+      const promotions = visibleCoupons.map((c) => {
         const isPercent =
           c.type === CouponType.PERCENTAGE ||
           String(c.type).toUpperCase().includes('PERCENT');
@@ -125,14 +250,31 @@ export class MagicCheckoutService {
     }
   }
 
-  /**
-   * 3. Apply Promotions API
-   * Validates promo code entered/selected by customer in Magic Checkout and calculates discount.
-   */
   async applyPromotion(body: any) {
     this.logger.log(`Magic Checkout Apply Promotion requested: ${JSON.stringify(body)}`);
-    const code = String(body?.promotion_code || '').trim().toUpperCase();
-    const cartTotalInPaise = Number(body?.cart?.cart_total) || 0;
+    const code = String(body?.code || body?.promotion_code || '').trim().toUpperCase();
+    const orderId = String(body?.order_id || '').trim();
+
+    if (!code) {
+      return {
+        failure_code: 'INVALID_PROMOTION',
+        failure_reason: 'Please enter a valid coupon code.',
+      };
+    }
+
+    let cartTotalInPaise =
+      Number(body?.cart?.cart_total) ||
+      Number(body?.amount) ||
+      0;
+
+    let fetchedOrder: any = null;
+    if (cartTotalInPaise <= 0 && orderId) {
+      fetchedOrder = await this.fetchRazorpayOrderSafe(orderId);
+      cartTotalInPaise =
+        Number(fetchedOrder?.line_items_total) ||
+        Number(fetchedOrder?.amount) ||
+        0;
+    }
 
     const coupon = await this.couponModel
       .findOne({
@@ -144,22 +286,34 @@ export class MagicCheckoutService {
 
     if (!coupon || (coupon.expiryDate && new Date(coupon.expiryDate) < new Date())) {
       return {
-        success: false,
-        error: {
-          code: 'INVALID_COUPON',
-          message: `Coupon code "${code}" is invalid or expired.`,
-        },
+        failure_code: 'INVALID_PROMOTION',
+        failure_reason: `Coupon code "${code}" is invalid or expired.`,
       };
     }
 
-    const minCartValueInPaise = Math.round((Number(coupon.minimumOrderValue) || 0) * 100);
-    if (cartTotalInPaise < minCartValueInPaise) {
+    if (coupon.usageLimit && Number(coupon.usedCount || 0) >= Number(coupon.usageLimit)) {
       return {
-        success: false,
-        error: {
-          code: 'MINIMUM_CART_VALUE_NOT_MET',
-          message: `This coupon requires a minimum cart value of ₹${coupon.minimumOrderValue}.`,
-        },
+        failure_code: 'INVALID_PROMOTION',
+        failure_reason: `Coupon code "${coupon.code}" usage limit has been reached.`,
+      };
+    }
+
+    if (isCouponUserRestricted(coupon)) {
+      const identity = await this.resolveCustomerIdentity(body, orderId, fetchedOrder);
+      const eligibility = evaluateCouponEligibilityForUser(coupon, identity);
+      if (!eligibility.eligible) {
+        return {
+          failure_code: eligibility.missingIdentity ? 'LOGIN_REQUIRED' : 'INVALID_PROMOTION',
+          failure_reason: eligibility.reason,
+        };
+      }
+    }
+
+    const minCartValueInPaise = Math.round((Number(coupon.minimumOrderValue) || 0) * 100);
+    if (minCartValueInPaise > 0 && cartTotalInPaise < minCartValueInPaise) {
+      return {
+        failure_code: 'REQUIREMENT_NOT_MET',
+        failure_reason: `Minimum cart value of ₹${coupon.minimumOrderValue} is required for coupon "${coupon.code}".`,
       };
     }
 
@@ -180,15 +334,26 @@ export class MagicCheckoutService {
       discountInPaise = Math.round(Number(coupon.value) * 100);
     }
 
-    discountInPaise = Math.min(discountInPaise, cartTotalInPaise);
-    const finalCartTotalInPaise = Math.max(0, cartTotalInPaise - discountInPaise);
+    if (cartTotalInPaise > 0) {
+      discountInPaise = Math.min(discountInPaise, cartTotalInPaise);
+    }
+
+    const description =
+      coupon.description ||
+      coupon.title ||
+      (isPercent
+        ? `Get ${coupon.value}% off on orders above ₹${coupon.minimumOrderValue || 0}`
+        : `Flat ₹${coupon.value} off on orders above ₹${coupon.minimumOrderValue || 0}`);
 
     return {
-      success: true,
-      promotion_code: coupon.code,
-      discount_amount: discountInPaise,
-      final_cart_total: finalCartTotalInPaise,
-      message: `Coupon "${coupon.code}" applied successfully!`,
+      promotion: {
+        reference_id: String((coupon as any)._id || coupon.code),
+        type: 'coupon',
+        code: coupon.code,
+        value: Math.max(0, Math.round(discountInPaise)),
+        value_type: 'fixed_amount',
+        description,
+      },
     };
   }
 
@@ -323,9 +488,32 @@ export class MagicCheckoutService {
         ? Math.round(Number(rzpPayment.amount) / 100)
         : Number(data.orderPayload.totalAmount) || 0;
 
+      const orderAmountRupees = rzpOrder?.amount
+        ? Math.round(Number(rzpOrder.amount) / 100)
+        : Number(data.orderPayload.totalAmount) || amountPaidRupees;
+
+      const shippingRupees =
+        Number(data.orderPayload.shipping) ||
+        (rzpOrder?.shipping_fee ? Math.round(Number(rzpOrder.shipping_fee) / 100) : 0);
+
+      const subtotalRupees =
+        Number(data.orderPayload.subtotal) ||
+        (rzpOrder?.line_items_total
+          ? Math.round(Number(rzpOrder.line_items_total) / 100)
+          : orderAmountRupees);
+
+      const expectedGrossRupees = subtotalRupees + shippingRupees;
+      const existingDiscount = Number(data.orderPayload.discount) || 0;
+      const inferredMagicCouponDiscount =
+        amountPaidRupees > 0 && expectedGrossRupees > amountPaidRupees
+          ? Math.max(existingDiscount, expectedGrossRupees - amountPaidRupees)
+          : existingDiscount;
+
       try {
         const enrichedPayload = {
           ...data.orderPayload,
+          discount: inferredMagicCouponDiscount,
+          shipping: shippingRupees,
           totalAmount: amountPaidRupees || data.orderPayload.totalAmount,
           paymentMethod: 'Razorpay Magic Checkout',
           paymentStatus: PaymentStatus.PAID,

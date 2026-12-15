@@ -30,7 +30,7 @@ JWT_EXPIRES_IN=7d
 FRONTEND_URL=http://localhost:5173
 RAZORPAY_KEY_ID=rzp_test_tohay_kids_12345
 RAZORPAY_KEY_SECRET=tohay_kids_razorpay_secret_key_12345
-ADMIN_EMAIL=admin@tohaykids.com
+ADMIN_EMAIL=info@tohaykids.com
 ADMIN_PASSWORD=AdminPassword123!
 ```
 
@@ -39,17 +39,21 @@ ADMIN_PASSWORD=AdminPassword123!
 ## 🚀 Running the Server
 
 ### 1. Install Dependencies
+
 ```bash
 npm install
 ```
 
 ### 2. Seed Database with Initial Data
+
 Populates Admin user, Sample Customer, products, categories, coupons, banners, and store settings:
+
 ```bash
 npm run seed
 ```
 
 ### 3. Start Development Server
+
 ```bash
 npm run start:dev
 ```
@@ -61,9 +65,9 @@ npm run start:dev
 
 ## 🔑 Default Development Credentials
 
-| Role | Email | Password |
-| :--- | :--- | :--- |
-| **Master Admin** | `admin@tohaykids.com` | `AdminPassword123!` |
+| Role                | Email                     | Password               |
+| :------------------ | :------------------------ | :--------------------- |
+| **Master Admin**    | `info@tohaykids.com`      | `AdminPassword123!`    |
 | **Sample Customer** | `ananya.sharma@gmail.com` | `CustomerPassword123!` |
 
 ---

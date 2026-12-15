@@ -26,7 +26,7 @@ export class StoreSettings {
   @Prop({ default: 'INV-' })
   invoicePrefix: string;
 
-  @Prop({ default: 'tohaykids@gmail.com' })
+  @Prop({ default: 'info@tohaykids.com' })
   contactEmail: string;
 
   @Prop({ default: '+91 92618 74142' })
@@ -38,10 +38,10 @@ export class StoreSettings {
   @Prop({ default: 'INR' })
   currencyCode: string;
 
-  @Prop({ default: '7-KHA-9 Jaipur Jawahar Nagar Sector 7, Behind Old Antra Hospital, Jaipur, Rajasthan 302004' })
+  @Prop({ default: '7-KHA-9 Jaipur Jawahar Nagar Sector 7 behind old Antra Hospital, Jaipur, Rajasthan, India 302004' })
   address: string;
 
-  @Prop({ default: 1499, type: Number })
+  @Prop({ default: 1500, type: Number })
   freeShippingThreshold: number;
 
   @Prop({ default: 99, type: Number })
@@ -49,6 +49,9 @@ export class StoreSettings {
 
   @Prop({ default: 5, type: Number })
   gstTaxRate: number;
+
+  @Prop({ type: [String], default: [] })
+  customSizes: string[];
 }
 
 export const StoreSettingsSchema = SchemaFactory.createForClass(StoreSettings);
