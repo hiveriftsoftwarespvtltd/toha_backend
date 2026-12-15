@@ -16,6 +16,10 @@ import {
 @Injectable()
 export class MagicCheckoutService {
   private readonly logger = new Logger(MagicCheckoutService.name);
+  private readonly recentOrderSubtotals = new Map<
+    string,
+    { subtotalPaise: number; expiresAt: number }
+  >();
 
   constructor(
     private ordersService: OrdersService,
@@ -55,25 +59,67 @@ export class MagicCheckoutService {
     return { freeShippingThreshold, standardShippingFee };
   }
 
+  private recordOrderSubtotal(orderId: string, subtotalPaise: number) {
+    if (!orderId || !Number.isFinite(subtotalPaise) || subtotalPaise <= 0) return;
+    const now = Date.now();
+    if (this.recentOrderSubtotals.size > 500) {
+      for (const [key, entry] of this.recentOrderSubtotals.entries()) {
+        if (entry.expiresAt <= now) {
+          this.recentOrderSubtotals.delete(key);
+        }
+      }
+    }
+    this.recentOrderSubtotals.set(orderId, {
+      subtotalPaise: Math.round(subtotalPaise),
+      expiresAt: now + 60 * 60 * 1000,
+    });
+  }
+
+  private sumLineItemsPaise(items: any): number {
+    if (!Array.isArray(items) || items.length === 0) return 0;
+    return items.reduce((sum, li) => {
+      const qty = Math.max(1, Number(li?.quantity ?? li?.qty ?? 1) || 1);
+      const explicitAmount = Number(li?.amount);
+      if (Number.isFinite(explicitAmount) && explicitAmount > 0) {
+        return sum + Math.round(explicitAmount);
+      }
+      const unit = Number(li?.offer_price ?? li?.unit_price ?? li?.price ?? 0);
+      return Number.isFinite(unit) && unit > 0 ? sum + Math.round(unit * qty) : sum;
+    }, 0);
+  }
+
   /**
    * 1. Shipping Serviceability API
    * Called by Razorpay Magic Checkout when a customer inputs or selects an address.
    * Evaluates address & order subtotal against StoreSettings shipping rules (Free at ₹1,500+, else ₹99).
    */
-  async calculateShipping(body: any) {
-    this.logger.log(`Magic Checkout Shipping calculation requested: ${JSON.stringify(body)}`);
+  async calculateShipping(body: any, query?: any) {
+    this.logger.log(
+      `Magic Checkout Shipping calculation requested: body=${JSON.stringify(body)} query=${JSON.stringify(query || {})}`,
+    );
     const addresses = Array.isArray(body?.addresses) ? body.addresses : [];
-    const orderId = String(body?.order_id || '').trim();
+    const orderId = String(
+      body?.order_id ||
+        body?.razorpay_order_id ||
+        body?.order?.id ||
+        query?.order_id ||
+        query?.razorpay_order_id ||
+        '',
+    ).trim();
 
     const { freeShippingThreshold, standardShippingFee } = await this.getShippingRules();
     const thresholdPaise = Math.round(freeShippingThreshold * 100);
 
-    let cartSubtotalInPaise =
-      Number(body?.cart?.cart_total) ||
-      Number(body?.amount) ||
-      0;
+    let cartSubtotalInPaise = 0;
 
     if (orderId) {
+      const cached = this.recentOrderSubtotals.get(orderId);
+      if (cached && cached.expiresAt > Date.now() && cached.subtotalPaise > 0) {
+        cartSubtotalInPaise = cached.subtotalPaise;
+      }
+    }
+
+    if (cartSubtotalInPaise <= 0 && orderId) {
       const rzpOrder = await this.fetchRazorpayOrderSafe(orderId);
       if (rzpOrder) {
         const fromNotes = Number(rzpOrder?.notes?.cart_subtotal_paise) || 0;
@@ -81,16 +127,24 @@ export class MagicCheckoutService {
           Number(rzpOrder?.line_items_total) ||
           Number(rzpOrder?.amount) ||
           0;
-        if (fromNotes > 0) {
-          cartSubtotalInPaise = fromNotes;
-        } else if (fromOrder > 0 && cartSubtotalInPaise <= 0) {
-          cartSubtotalInPaise = fromOrder;
-        }
+        cartSubtotalInPaise = fromNotes > 0 ? fromNotes : fromOrder;
       }
     }
 
+    if (cartSubtotalInPaise <= 0) {
+      cartSubtotalInPaise =
+        Number(body?.cart?.cart_total) ||
+        Number(body?.order_amount) ||
+        Number(body?.total_amount) ||
+        Number(body?.amount) ||
+        Number(query?.amount) ||
+        this.sumLineItemsPaise(body?.line_items) ||
+        this.sumLineItemsPaise(body?.cart?.items) ||
+        0;
+    }
+
     const shippingChargeInPaise =
-      cartSubtotalInPaise > 0 && cartSubtotalInPaise < thresholdPaise
+      freeShippingThreshold > 0 && cartSubtotalInPaise < thresholdPaise
         ? Math.round(standardShippingFee * 100)
         : 0;
     const isFreeShipping = shippingChargeInPaise === 0;
@@ -377,12 +431,20 @@ export class MagicCheckoutService {
     }
 
     const receipt = payload.receipt || `magic_${Date.now()}`;
-    return await this.paymentsService.createRazorpayOrder(
+    const orderResult = await this.paymentsService.createRazorpayOrder(
       payload.amount,
       receipt,
       payload.notes,
       payload.line_items,
     );
+
+    const createdOrderId = String((orderResult as any)?.id || '').trim();
+    const cachedSubtotalPaise =
+      Number(payload.notes?.cart_subtotal_paise) ||
+      Math.round((Number(payload.amount) || 0) * 100);
+    this.recordOrderSubtotal(createdOrderId, cachedSubtotalPaise);
+
+    return orderResult;
   }
 
   /**

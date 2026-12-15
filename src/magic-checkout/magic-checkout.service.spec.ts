@@ -230,5 +230,17 @@ describe('MagicCheckoutService Coupon Apply Contract', () => {
     assert.equal(exactRes.addresses[0].shipping_methods[0].shipping_fee, 0);
     assert.equal(exactRes.addresses[0].shipping_methods[0].charge, 0);
     assert.equal(exactRes.addresses[0].shipping_methods[0].name, 'Express Delivery');
+
+    const lineItemsFallback = await exactService.calculateShipping({
+      razorpay_order_id: '',
+      line_items: [{ unit_price: 20000, quantity: 1 }],
+      addresses: [{ id: '0', zipcode: '201301', state: 'UP' }],
+    });
+    assert.equal(lineItemsFallback.addresses[0].shipping_methods[0].shipping_fee, 9900);
+
+    const noSubtotalSafeDefault = await exactService.calculateShipping({
+      addresses: [{ id: '0', zipcode: '201301', state: 'UP' }],
+    });
+    assert.equal(noSubtotalSafeDefault.addresses[0].shipping_methods[0].shipping_fee, 9900);
   });
 });

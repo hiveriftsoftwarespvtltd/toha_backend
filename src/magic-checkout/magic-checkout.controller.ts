@@ -3,6 +3,7 @@ import {
   Post,
   Get,
   Body,
+  Query,
   Param,
   Req,
   Res,
@@ -37,10 +38,15 @@ export class MagicCheckoutController {
    * 1. Shipping Info URL (Registered in Razorpay Dashboard -> Shipping Setup)
    * Method: POST
    */
+  @Get('shipping')
+  async calculateShippingGet(@Query() query: any) {
+    return await this.magicCheckoutService.calculateShipping(query, query);
+  }
+
   @Post('shipping')
   @HttpCode(HttpStatus.OK)
-  async calculateShipping(@Body() body: any) {
-    return await this.magicCheckoutService.calculateShipping(body);
+  async calculateShipping(@Body() body: any, @Query() query: any) {
+    return await this.magicCheckoutService.calculateShipping(body, query);
   }
 
   /**
