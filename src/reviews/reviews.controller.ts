@@ -20,6 +20,30 @@ export class ReviewsController {
     return { success: true, message: 'Reviews retrieved', data };
   }
 
+  @Get('my')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Customer: Get reviews submitted by current user' })
+  async getMyReviews(@CurrentUser() user: UserDocument) {
+    const data = await this.reviewsService.findMyReviews(user._id.toString());
+    return { success: true, message: 'My reviews retrieved', data };
+  }
+
+  @Get('eligibility/:productId')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Customer: Check whether current user can review this product (delivered purchase)' })
+  async getEligibility(
+    @CurrentUser() user: UserDocument,
+    @Param('productId') productId: string,
+  ) {
+    const data = await this.reviewsService.getReviewEligibility(
+      user._id.toString(),
+      productId,
+    );
+    return { success: true, message: 'Review eligibility checked', data };
+  }
+
   @Post()
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()

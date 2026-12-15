@@ -12,6 +12,9 @@ export class InventoryAdjustment {
   @Prop({ required: true })
   productName: string;
 
+  @Prop({ default: '' })
+  size: string;
+
   @Prop({ required: true, type: Number })
   previousStock: number;
 

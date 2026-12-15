@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
 import { User, UserDocument } from '../users/schemas/user.schema';
 import { SignupDto } from './dto/signup.dto';
 import { LoginDto } from './dto/login.dto';
@@ -172,6 +173,123 @@ export class AuthService {
 
     const updatedUser = await user.save();
     return this.sanitizeUser(updatedUser);
+  }
+
+  private normalizeIndianPhone10(rawPhone?: string): string {
+    const digits = String(rawPhone || '').replace(/\D/g, '');
+    if (digits.length < 10) return '';
+    const last10 = digits.slice(-10);
+    if (last10 === '9876543210' || /^0+$/.test(last10)) return '';
+    return last10;
+  }
+
+  private isPlaceholderCustomerEmail(email?: string): boolean {
+    const clean = String(email || '').trim().toLowerCase();
+    return (
+      !clean ||
+      clean === 'parent@tohaykids.com' ||
+      clean === 'tohaykids@gmail.com' ||
+      clean.endsWith('@phone.tohaykids.local')
+    );
+  }
+
+  /**
+   * Finds or creates a CUSTOMER account using a Razorpay-verified mobile number
+   * and returns JWT session tokens. Admin accounts are strictly excluded and
+   * must continue logging in via email/password on the admin portal.
+   */
+  async findOrCreateCustomerFromVerifiedPhone(params: {
+    phone: string;
+    email?: string;
+    name?: string;
+  }) {
+    const last10 = this.normalizeIndianPhone10(params?.phone);
+    if (!last10) return null;
+
+    const canonicalPhone = `+91${last10}`;
+    const phoneRegex = new RegExp(`${last10.split('').join('\\D*')}$`);
+    const rawEmail = String(params?.email || '').trim().toLowerCase();
+    const realEmail = this.isPlaceholderCustomerEmail(rawEmail) ? '' : rawEmail;
+    const cleanName = String(params?.name || '').trim();
+
+    let customer = await this.userModel.findOne({ phone: phoneRegex }).exec();
+    if (customer) {
+      if (customer.role !== Role.CUSTOMER || customer.isActive === false) {
+        return null;
+      }
+      let dirty = false;
+      if (this.normalizeIndianPhone10(customer.phone) !== last10) {
+        customer.phone = canonicalPhone;
+        dirty = true;
+      }
+      if (cleanName && (!customer.name || customer.name === 'Valued Customer')) {
+        customer.name = cleanName;
+        dirty = true;
+      }
+      if (realEmail && this.isPlaceholderCustomerEmail(customer.email)) {
+        const emailOwner = await this.userModel.findOne({ email: realEmail }).exec();
+        if (!emailOwner) {
+          customer.email = realEmail;
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        await customer.save();
+      }
+    } else if (realEmail) {
+      const emailOwner = await this.userModel.findOne({ email: realEmail }).exec();
+      if (emailOwner) {
+        if (emailOwner.role !== Role.CUSTOMER || emailOwner.isActive === false) {
+          return null;
+        }
+        if (!this.normalizeIndianPhone10(emailOwner.phone)) {
+          emailOwner.phone = canonicalPhone;
+          if (cleanName && (!emailOwner.name || emailOwner.name === 'Valued Customer')) {
+            emailOwner.name = cleanName;
+          }
+          await emailOwner.save();
+        }
+        customer = emailOwner;
+      }
+    }
+
+    if (!customer) {
+      let emailToAssign = realEmail || `phone.${last10}@phone.tohaykids.local`;
+      const conflict = await this.userModel.findOne({ email: emailToAssign }).exec();
+      if (conflict) {
+        emailToAssign = `phone.${last10}.${Date.now()}@phone.tohaykids.local`;
+      }
+
+      const randomSecret = crypto.randomBytes(24).toString('hex');
+      const passwordHash = await bcrypt.hash(randomSecret, 10);
+
+      try {
+        customer = await new this.userModel({
+          name: cleanName || 'Valued Customer',
+          email: emailToAssign,
+          phone: canonicalPhone,
+          passwordHash,
+          role: Role.CUSTOMER,
+        }).save();
+      } catch (err: any) {
+        if (err?.code === 11000) {
+          const retried = await this.userModel.findOne({ phone: phoneRegex }).exec();
+          if (!retried || retried.role !== Role.CUSTOMER || retried.isActive === false) {
+            return null;
+          }
+          customer = retried;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const tokens = await this.generateTokens(customer);
+    return {
+      user: this.sanitizeUser(customer),
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+    };
   }
 
   sanitizeUser(user: UserDocument) {

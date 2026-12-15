@@ -4,8 +4,10 @@ import { Model } from 'mongoose';
 import { Order, OrderDocument } from '../orders/schemas/order.schema';
 import { Coupon, CouponDocument } from '../coupons/schemas/coupon.schema';
 import { StoreSettings, StoreSettingsDocument } from '../settings/schemas/settings.schema';
+import { Address, AddressDocument } from '../addresses/schemas/address.schema';
 import { OrdersService } from '../orders/orders.service';
 import { PaymentsService } from '../payments/payments.service';
+import { AuthService } from '../auth/auth.service';
 import { PaymentStatus, CouponType } from '../common/enums';
 import { isMockRazorpayConfig, verifyRazorpaySignature } from '../payments/razorpay.helper';
 import {
@@ -34,6 +36,8 @@ export class MagicCheckoutService {
     @InjectModel(Order.name) private orderModel: Model<OrderDocument>,
     @InjectModel(Coupon.name) private couponModel: Model<CouponDocument>,
     @Optional() @InjectModel(StoreSettings.name) private settingsModel?: Model<StoreSettingsDocument>,
+    @Optional() private authService?: AuthService,
+    @Optional() @InjectModel(Address.name) private addressModel?: Model<AddressDocument>,
   ) { }
 
   private async getShippingRules(): Promise<{
@@ -577,9 +581,103 @@ export class MagicCheckoutService {
     return orderResult;
   }
 
+  private async resolveMagicAuthAndSaveAddress(params: {
+    validUserId: string;
+    isMockMode: boolean;
+    rzpOrder: any;
+    rzpPayment: any;
+    payloadAddr: any;
+    mergedAddress: any;
+  }): Promise<{
+    resolvedUserId: string;
+    auth: { user: any; accessToken: string } | null;
+  }> {
+    const rzpCustomer = params.rzpOrder?.customer_details || {};
+    const rzpShip = rzpCustomer?.shipping_address || {};
+
+    // In live mode, trust ONLY Razorpay server-verified contact/email/name for issuing an auth session.
+    // Prefer the OTP-verified buyer contact (customer_details.contact / payment.contact) over shipping recipient phone.
+    const verifiedPhone = params.isMockMode
+      ? rzpCustomer.contact || params.rzpPayment?.contact || rzpShip.contact || params.payloadAddr?.phone || ''
+      : rzpCustomer.contact || params.rzpPayment?.contact || rzpShip.contact || '';
+
+    const verifiedEmail = params.isMockMode
+      ? rzpCustomer.email || params.rzpPayment?.email || params.payloadAddr?.email || ''
+      : rzpCustomer.email || params.rzpPayment?.email || '';
+
+    const verifiedName =
+      rzpShip.name ||
+      rzpCustomer.name ||
+      params.payloadAddr?.name ||
+      params.mergedAddress?.name ||
+      '';
+
+    let resolvedUserId = params.validUserId;
+    let auth: { user: any; accessToken: string } | null = null;
+
+    if (!resolvedUserId && verifiedPhone && typeof this.authService?.findOrCreateCustomerFromVerifiedPhone === 'function') {
+      try {
+        const session = await this.authService.findOrCreateCustomerFromVerifiedPhone({
+          phone: verifiedPhone,
+          email: verifiedEmail,
+          name: verifiedName,
+        });
+        if (session?.user && session?.accessToken) {
+          resolvedUserId = String(session.user._id || session.user.id || '');
+          auth = {
+            user: session.user,
+            accessToken: session.accessToken,
+          };
+        }
+      } catch (err: any) {
+        this.logger.warn(`Magic Checkout auto-login skipped: ${err?.message || err}`);
+      }
+    }
+
+    if (
+      resolvedUserId &&
+      this.addressModel &&
+      params.mergedAddress?.flat &&
+      params.mergedAddress?.city &&
+      params.mergedAddress?.pincode
+    ) {
+      try {
+        const existingCount = await this.addressModel.countDocuments({ user: resolvedUserId }).exec();
+        const duplicateAddr = await this.addressModel
+          .findOne({
+            user: resolvedUserId,
+            pincode: String(params.mergedAddress.pincode).trim(),
+            flat: String(params.mergedAddress.flat).trim(),
+          })
+          .exec();
+
+        if (!duplicateAddr) {
+          await new this.addressModel({
+            user: resolvedUserId,
+            type: 'Home',
+            name: String(params.mergedAddress.name || 'Customer').trim(),
+            phone: String(params.mergedAddress.phone || verifiedPhone || '').trim() || '+910000000000',
+            flat: String(params.mergedAddress.flat).trim(),
+            street: String(params.mergedAddress.street || params.mergedAddress.city).trim(),
+            city: String(params.mergedAddress.city).trim(),
+            state: String(params.mergedAddress.state || 'India').trim(),
+            pincode: String(params.mergedAddress.pincode).trim(),
+            country: 'India',
+            isDefault: existingCount === 0,
+          }).save();
+        }
+      } catch (err: any) {
+        this.logger.warn(`Could not save Magic Checkout shipping address: ${err?.message || err}`);
+      }
+    }
+
+    return { resolvedUserId, auth };
+  }
+
   /**
    * 5. Verify Payment & Create MongoDB Order
    * Verifies HMAC-SHA256 signature, enriches address from Razorpay Magic Checkout customer_details,
+   * auto-authenticates guest customers using their Razorpay-verified mobile number,
    * and idempotently records Order & Payment in DB.
    */
   async verifyMagicPayment(data: {
@@ -591,18 +689,41 @@ export class MagicCheckoutService {
   }) {
     const keyId = this.paymentsService.getKeyId();
     const keySecret = this.paymentsService.getKeySecret();
+    const isMockMode = isMockRazorpayConfig(keyId);
 
     const isValid = verifyRazorpaySignature({
       orderId: data.razorpay_order_id,
       paymentId: data.razorpay_payment_id,
       signature: data.razorpay_signature,
       keySecret,
-      allowSimulated: isMockRazorpayConfig(keyId),
+      allowSimulated: isMockMode,
     });
 
     if (!isValid) {
       throw new BadRequestException('Invalid Razorpay signature validation.');
     }
+
+    const validUserId =
+      data.userId && /^[a-f\d]{24}$/i.test(String(data.userId))
+        ? String(data.userId)
+        : '';
+
+    const rzpClient = this.paymentsService.getRazorpayClient();
+    const fetchRazorpayOrderAndPayment = async () => {
+      let rzpOrder: any = null;
+      let rzpPayment: any = null;
+      if (rzpClient && !isMockMode) {
+        try {
+          [rzpOrder, rzpPayment] = await Promise.all([
+            rzpClient.orders.fetch(data.razorpay_order_id).catch(() => null),
+            rzpClient.payments.fetch(data.razorpay_payment_id).catch(() => null),
+          ]);
+        } catch (err: any) {
+          this.logger.warn(`Could not fetch Razorpay details during verify: ${err?.message || err}`);
+        }
+      }
+      return { rzpOrder, rzpPayment };
+    };
 
     // Idempotency check: avoid creating duplicate orders if verified twice or via webhook
     const existingOrder = await this.orderModel
@@ -615,35 +736,43 @@ export class MagicCheckoutService {
       .exec();
 
     if (existingOrder) {
+      let auth: { user: any; accessToken: string } | null = null;
+      if (!validUserId) {
+        const { rzpOrder, rzpPayment } = await fetchRazorpayOrderAndPayment();
+        const sessionRes = await this.resolveMagicAuthAndSaveAddress({
+          validUserId: '',
+          isMockMode,
+          rzpOrder,
+          rzpPayment,
+          payloadAddr: data.orderPayload?.shippingAddress || {},
+          mergedAddress: existingOrder.shippingAddress || {},
+        });
+        auth = sessionRes.auth;
+        if (sessionRes.resolvedUserId && !existingOrder.user) {
+          existingOrder.user = sessionRes.resolvedUserId as any;
+          await existingOrder.save().catch(() => {});
+        }
+      }
+
       return {
         success: true,
         orderCreated: true,
         order: existingOrder,
         paymentId: data.razorpay_payment_id,
         orderId: data.razorpay_order_id,
+        auth,
       };
     }
 
     // Enrich customer & shipping address from Razorpay Magic Checkout order/payment details
-    const rzpClient = this.paymentsService.getRazorpayClient();
-    let rzpOrder: any = null;
-    let rzpPayment: any = null;
-    if (rzpClient && !isMockRazorpayConfig(keyId)) {
-      try {
-        [rzpOrder, rzpPayment] = await Promise.all([
-          rzpClient.orders.fetch(data.razorpay_order_id).catch(() => null),
-          rzpClient.payments.fetch(data.razorpay_payment_id).catch(() => null),
-        ]);
-      } catch (err: any) {
-        this.logger.warn(`Could not fetch Razorpay details during verify: ${err?.message || err}`);
-      }
-    }
+    const { rzpOrder, rzpPayment } = await fetchRazorpayOrderAndPayment();
 
     const rzpCustomer = rzpOrder?.customer_details || {};
     const rzpShip = rzpCustomer?.shipping_address || {};
 
     let createdOrder: any = null;
     let orderError: string | null = null;
+    let auth: { user: any; accessToken: string } | null = null;
 
     if (data.orderPayload) {
       const payloadAddr = data.orderPayload.shippingAddress || {};
@@ -671,10 +800,16 @@ export class MagicCheckoutService {
         pincode: rzpShip.zipcode || payloadAddr.pincode || '',
       };
 
-      const validUserId =
-        data.userId && /^[a-f\d]{24}$/i.test(String(data.userId))
-          ? String(data.userId)
-          : '';
+      const sessionRes = await this.resolveMagicAuthAndSaveAddress({
+        validUserId,
+        isMockMode,
+        rzpOrder,
+        rzpPayment,
+        payloadAddr,
+        mergedAddress,
+      });
+      const resolvedUserId = sessionRes.resolvedUserId;
+      auth = sessionRes.auth;
 
       const amountPaidRupees = rzpPayment?.amount
         ? Math.round(Number(rzpPayment.amount) / 100)
@@ -714,7 +849,7 @@ export class MagicCheckoutService {
           shippingAddress: mergedAddress,
         };
 
-        createdOrder = await this.ordersService.createOrder(validUserId, enrichedPayload);
+        createdOrder = await this.ordersService.createOrder(resolvedUserId, enrichedPayload);
 
         await this.paymentsService.recordPaymentTransaction({
           orderId: createdOrder.id,
@@ -747,6 +882,7 @@ export class MagicCheckoutService {
       order: createdOrder,
       paymentId: data.razorpay_payment_id,
       orderId: data.razorpay_order_id,
+      auth,
     };
   }
 }

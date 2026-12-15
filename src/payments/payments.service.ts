@@ -331,6 +331,82 @@ export class PaymentsService {
   }
 
   async findAllAdminPayments() {
-    return await this.paymentModel.find().sort({ createdAt: -1 }).exec();
+    const [payments, orders] = await Promise.all([
+      this.paymentModel
+        .find({
+          method: { $nin: ['indisell_quote', 'indisell_idempotency', 'indisell_cache'] },
+          txnId: { $not: /^(quote_|idem_)/i },
+        })
+        .sort({ createdAt: -1 })
+        .lean()
+        .exec(),
+      this.orderModel
+        .find()
+        .select(
+          'id customerName customerEmail customerPhone paymentMethod paymentStatus orderStatus totalAmount razorpayOrderId razorpayPaymentId createdAt',
+        )
+        .sort({ createdAt: -1 })
+        .lean()
+        .exec(),
+    ]);
+
+    const orderById = new Map<string, any>();
+    for (const o of orders || []) {
+      if (o?.id) orderById.set(String(o.id), o);
+    }
+
+    const seenOrderIds = new Set<string>();
+    const results: any[] = [];
+
+    for (const p of payments || []) {
+      const ord = orderById.get(String(p.orderId || ''));
+      if (ord?.id) seenOrderIds.add(String(ord.id));
+
+      const rawName = String(p.customerName || '').trim();
+      const safeCustomerName =
+        rawName && !rawName.startsWith('{') && !rawName.startsWith('[')
+          ? rawName
+          : ord?.customerName || 'Customer';
+
+      results.push({
+        id: p.txnId,
+        txnId: p.txnId,
+        orderId: p.orderId,
+        customerName: safeCustomerName,
+        customerEmail: ord?.customerEmail || '',
+        customerPhone: ord?.customerPhone || '',
+        amount: Number(p.amount ?? ord?.totalAmount ?? 0),
+        method: p.method || ord?.paymentMethod || 'Razorpay Online',
+        paymentMethod: p.method || ord?.paymentMethod || 'Razorpay Online',
+        status: p.status || ord?.paymentStatus || PaymentStatus.PAID,
+        orderStatus: ord?.orderStatus || '',
+        gatewayTxnId: p.gatewayTxnId || ord?.razorpayPaymentId || '',
+        razorpayOrderId: ord?.razorpayOrderId || '',
+        createdAt: (p as any).createdAt || ord?.createdAt || null,
+      });
+    }
+
+    // Backfill real orders that do not yet have a dedicated Payment row
+    for (const o of orders || []) {
+      if (!o?.id || seenOrderIds.has(String(o.id))) continue;
+      results.push({
+        id: `TXN-${o.id}`,
+        txnId: `TXN-${o.id}`,
+        orderId: o.id,
+        customerName: o.customerName || 'Customer',
+        customerEmail: o.customerEmail || '',
+        customerPhone: o.customerPhone || '',
+        amount: Number(o.totalAmount || 0),
+        method: o.paymentMethod || 'Online',
+        paymentMethod: o.paymentMethod || 'Online',
+        status: o.paymentStatus || PaymentStatus.PENDING,
+        orderStatus: o.orderStatus || '',
+        gatewayTxnId: o.razorpayPaymentId || '',
+        razorpayOrderId: o.razorpayOrderId || '',
+        createdAt: (o as any).createdAt || null,
+      });
+    }
+
+    return results;
   }
 }

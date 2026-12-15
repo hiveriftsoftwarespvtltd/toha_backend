@@ -99,6 +99,9 @@ export class Product {
   @Prop({ default: 10, type: Number, index: true })
   stock: number;
 
+  @Prop({ default: 10, type: Number })
+  lowStockThreshold: number;
+
   @Prop({ type: [String], required: true })
   images: string[];
 

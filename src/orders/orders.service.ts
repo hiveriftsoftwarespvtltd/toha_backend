@@ -1,3 +1,4 @@
+
 import { Injectable, NotFoundException, BadRequestException, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
@@ -398,22 +399,48 @@ export class OrdersService {
     return order;
   }
 
-  async trackOrder(orderNumber: string) {
-    const order = await this.orderModel.findOne({ id: orderNumber }).exec();
-    if (!order) {
-      throw new NotFoundException(`Order #${orderNumber} not found`);
-    }
+  private async syncOrderLiveTrackingBestEffort(order: any): Promise<any> {
+    const isTerminalStatus =
+      order.orderStatus === OrderStatus.DELIVERED ||
+      order.orderStatus === OrderStatus.CANCELLED ||
+      order.deliveryStatus === DeliveryStatus.DELIVERED ||
+      order.deliveryStatus === DeliveryStatus.CANCELLED;
 
+    if (
+      !isTerminalStatus &&
+      order.awbNumber &&
+      order.deliveryProvider === 'DELHIVERY' &&
+      typeof this.deliveryService?.getTracking === 'function'
+    ) {
+      try {
+        const synced = await this.deliveryService.getTracking(order.id, false);
+        if (synced && (synced as any).order) {
+          return (synced as any).order;
+        }
+      } catch {
+        // Keep public order tracking resilient even if Delhivery live sync fails
+      }
+    }
+    return order;
+  }
+
+  private formatPublicTrackingOrder(order: any, settings: any) {
     const rawPhone = String(order.customerPhone || '').replace(/\D/g, '');
     const maskedPhone =
       rawPhone.length >= 4 ? `******${rawPhone.slice(-4)}` : '';
 
-    const settings = await this.settingsModel.findOne().lean().exec();
     const rawPan = String(settings?.pan || 'AXXPK4042L').trim().toUpperCase();
     const maskedPan =
       rawPan.length > 4
         ? `${'X'.repeat(rawPan.length - 4)}${rawPan.slice(-4)}`
         : rawPan;
+
+    const awbNumber = String(order.awbNumber || '').trim();
+    const isDelhivery = order.deliveryProvider === 'DELHIVERY' || Boolean(awbNumber);
+    const trackingUrl =
+      awbNumber && isDelhivery
+        ? `https://www.delhivery.com/track/package/${encodeURIComponent(awbNumber)}`
+        : '';
 
     return {
       id: order.id,
@@ -455,14 +482,105 @@ export class OrdersService {
       },
       deliveryProvider: order.deliveryProvider || '',
       deliveryStatus: order.deliveryStatus || '',
-      awbNumber: order.awbNumber || '',
+      awbNumber,
+      trackingUrl,
+      trackingEvents: Array.isArray(order.trackingEvents) ? order.trackingEvents : [],
+      lastTrackingUpdate: order.lastTrackingUpdate || null,
+      pickupScheduledDate: order.pickupScheduledDate || '',
+      deliveredAt: (order as any).deliveredAt || null,
       reverseAwbNumber: order.reverseAwbNumber || '',
       reverseDeliveryStatus: order.reverseDeliveryStatus || '',
+      reverseTrackingEvents: Array.isArray((order as any).reverseTrackingEvents)
+        ? (order as any).reverseTrackingEvents
+        : [],
       courier: order.courier,
       timeline: order.timeline,
       items: order.items,
       createdAt: (order as any).createdAt || null,
     };
+  }
+
+  async trackOrder(orderNumber: string) {
+    const cleanRef = String(orderNumber || '').trim().replace(/^#+/, '').trim();
+    if (!cleanRef) {
+      throw new NotFoundException('Please provide a valid Order ID or AWB number');
+    }
+    const upperRef = cleanRef.toUpperCase();
+    const escapedRef = this.escapeRegex(cleanRef);
+
+    let order: any = await this.orderModel
+      .findOne({
+        $or: [
+          { id: upperRef },
+          { id: new RegExp(`^${escapedRef}$`, 'i') },
+          { awbNumber: cleanRef },
+        ],
+      })
+      .exec();
+    if (!order) {
+      throw new NotFoundException(`Order #${upperRef} not found`);
+    }
+
+    order = await this.syncOrderLiveTrackingBestEffort(order);
+    const settings = await this.settingsModel.findOne().lean().exec();
+    return this.formatPublicTrackingOrder(order, settings);
+  }
+
+  async trackOrdersByPhoneAndPincode(phone: string, pincode: string) {
+    const phone10 = this.normalizeIndianPhone10(phone);
+    if (!phone10) {
+      throw new BadRequestException('Please enter a valid 10-digit mobile number.');
+    }
+
+    const cleanPincode = String(pincode || '').replace(/\D/g, '').trim();
+    if (!/^\d{6}$/.test(cleanPincode)) {
+      throw new BadRequestException('Please enter a valid 6-digit delivery pincode.');
+    }
+
+    const phoneRegex = this.buildFlexiblePhoneRegex(phone10);
+    let matchingUserIds: any[] = [];
+    if (typeof (this.userModel as any)?.find === 'function') {
+      try {
+        const matchedUsers = await this.userModel
+          .find({ phone: phoneRegex })
+          .select('_id')
+          .lean()
+          .exec();
+        matchingUserIds = (matchedUsers || []).map((u: any) => u._id).filter(Boolean);
+      } catch {
+        matchingUserIds = [];
+      }
+    }
+
+    const phoneFilters: any[] = [
+      { customerPhone: phoneRegex },
+      { 'shippingAddress.phone': phoneRegex },
+    ];
+    if (matchingUserIds.length > 0) {
+      phoneFilters.push({ user: { $in: matchingUserIds } });
+    }
+
+    const orders = await this.orderModel
+      .find({
+        'shippingAddress.pincode': cleanPincode,
+        $or: phoneFilters,
+      })
+      .sort({ createdAt: -1 })
+      .limit(20)
+      .exec();
+
+    if (!orders || orders.length === 0) {
+      return [];
+    }
+
+    const settings = await this.settingsModel.findOne().lean().exec();
+    const syncedOrders = await Promise.all(
+      orders.map((ord, index) =>
+        index < 3 ? this.syncOrderLiveTrackingBestEffort(ord) : Promise.resolve(ord),
+      ),
+    );
+
+    return syncedOrders.map((ord) => this.formatPublicTrackingOrder(ord, settings));
   }
 
   async findAllAdminOrders(query: { status?: string; search?: string; page?: number; limit?: number }) {

@@ -409,4 +409,143 @@ describe('MagicCheckoutService Coupon Apply Contract', () => {
     });
     assert.equal(blockedApply.failure_code, 'INVALID_PROMOTION');
   });
+
+  it('auto-authenticates guest checkout strictly from Razorpay server-verified contact in live mode', async () => {
+    const crypto = await import('node:crypto');
+    const keySecret = 'live_secret_xyz';
+    const orderId = 'order_live_autologin';
+    const paymentId = 'pay_live_autologin';
+    const sig = crypto
+      .createHmac('sha256', keySecret)
+      .update(`${orderId}|${paymentId}`)
+      .digest('hex');
+
+    let razorpayVerifiedPhoneReturned = '+919822233344';
+    const authCalls: any[] = [];
+    const createdOrderUserIds: string[] = [];
+    const savedTxns: any[] = [];
+
+    const paymentsServiceMock: any = {
+      getKeyId: () => 'rzp_live_key123',
+      getKeySecret: () => keySecret,
+      getRazorpayClient: () => ({
+        orders: {
+          fetch: async () => ({
+            id: orderId,
+            amount: 160000,
+            line_items_total: 160000,
+            shipping_fee: 0,
+            customer_details: razorpayVerifiedPhoneReturned
+              ? {
+                  name: 'Verified Mom',
+                  email: 'verified.mom@example.com',
+                  contact: razorpayVerifiedPhoneReturned,
+                  shipping_address: {
+                    name: 'Verified Mom',
+                    contact: razorpayVerifiedPhoneReturned,
+                    line1: '12 Pink Park',
+                    city: 'Jaipur',
+                    state: 'Rajasthan',
+                    zipcode: '302004',
+                  },
+                }
+              : {},
+          }),
+        },
+        payments: {
+          fetch: async () => ({
+            id: paymentId,
+            amount: 160000,
+            contact: razorpayVerifiedPhoneReturned || undefined,
+          }),
+        },
+      }),
+      recordPaymentTransaction: async (tx: any) => {
+        savedTxns.push(tx);
+      },
+    };
+
+    const ordersServiceMock: any = {
+      createOrder: async (userId: string, payload: any) => {
+        createdOrderUserIds.push(userId);
+        return {
+          id: 'TK77889',
+          user: userId || null,
+          customerName: payload.shippingAddress?.name,
+          totalAmount: payload.totalAmount,
+        };
+      },
+    };
+
+    const orderModelMock: any = {
+      findOne: () => ({ exec: async () => null }),
+    };
+
+    const authServiceMock: any = {
+      findOrCreateCustomerFromVerifiedPhone: async (params: any) => {
+        authCalls.push(params);
+        return {
+          user: {
+            _id: '507f1f77bcf86cd799439077',
+            name: params.name,
+            phone: '+919822233344',
+            role: 'CUSTOMER',
+          },
+          accessToken: 'jwt_verified_customer_token',
+        };
+      },
+    };
+
+    const service = new MagicCheckoutService(
+      ordersServiceMock,
+      paymentsServiceMock,
+      orderModelMock,
+      {} as any,
+      undefined,
+      authServiceMock,
+    );
+
+    const res: any = await service.verifyMagicPayment({
+      razorpay_order_id: orderId,
+      razorpay_payment_id: paymentId,
+      razorpay_signature: sig,
+      userId: '',
+      orderPayload: {
+        items: [{ productId: 'P1', price: 1600, qty: 1 }],
+        subtotal: 1600,
+        totalAmount: 1600,
+        shippingAddress: {
+          name: 'Spoofed Client',
+          phone: '9999900000',
+        },
+      },
+    });
+
+    assert.equal(authCalls.length, 1);
+    assert.equal(authCalls[0].phone, '+919822233344');
+    assert.deepEqual(createdOrderUserIds, ['507f1f77bcf86cd799439077']);
+    assert.equal(res.auth?.accessToken, 'jwt_verified_customer_token');
+    assert.equal(res.orderCreated, true);
+    assert.equal(savedTxns.length, 1);
+
+    // Live mode must NOT trust client payloadAddr.phone when Razorpay server contact is absent
+    razorpayVerifiedPhoneReturned = '';
+    const unverifiedRes: any = await service.verifyMagicPayment({
+      razorpay_order_id: orderId,
+      razorpay_payment_id: paymentId,
+      razorpay_signature: sig,
+      userId: '',
+      orderPayload: {
+        items: [{ productId: 'P1', price: 1600, qty: 1 }],
+        subtotal: 1600,
+        totalAmount: 1600,
+        shippingAddress: {
+          name: 'Spoofed Client',
+          phone: '9999900000',
+        },
+      },
+    });
+    assert.equal(authCalls.length, 1);
+    assert.equal(unverifiedRes.auth, null);
+  });
 });

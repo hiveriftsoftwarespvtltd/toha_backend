@@ -38,10 +38,24 @@ export class OrdersController {
   }
 
   @Get('orders/track/:orderNumber')
-  @ApiOperation({ summary: 'Public: Track order status timeline by Order ID' })
+  @ApiOperation({ summary: 'Public: Track order status timeline by Order ID or AWB' })
   async trackOrder(@Param('orderNumber') orderNumber: string) {
     const data = await this.ordersService.trackOrder(orderNumber);
     return { success: true, message: 'Tracking information retrieved', data };
+  }
+
+  @Post('orders/track-by-phone')
+  @ApiOperation({ summary: 'Public: Find and track orders using verified mobile number + delivery pincode' })
+  async trackOrdersByPhone(@Body() body: { phone: string; pincode: string }) {
+    const data = await this.ordersService.trackOrdersByPhoneAndPincode(
+      body?.phone,
+      body?.pincode,
+    );
+    return {
+      success: true,
+      message: data.length > 0 ? `Found ${data.length} matching order(s)` : 'No matching orders found',
+      data,
+    };
   }
 
   @Get('orders/:id')
