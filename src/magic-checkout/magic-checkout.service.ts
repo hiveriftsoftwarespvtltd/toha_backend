@@ -59,8 +59,23 @@ export class MagicCheckoutService {
     return { freeShippingThreshold, standardShippingFee };
   }
 
-  private recordOrderSubtotal(orderId: string, subtotalPaise: number) {
-    if (!orderId || !Number.isFinite(subtotalPaise) || subtotalPaise <= 0) return;
+  private extractRazorpayOrderId(body: any, query?: any): string {
+    const candidates = [
+      body?.razorpay_order_id,
+      query?.razorpay_order_id,
+      body?.order?.id,
+      body?.order_id,
+      query?.order_id,
+    ];
+    for (const raw of candidates) {
+      const val = String(raw || '').trim();
+      if (val.startsWith('order_')) return val;
+    }
+    return String(body?.order_id || query?.order_id || '').trim();
+  }
+
+  private recordOrderSubtotal(orderId: string, receipt: string, subtotalPaise: number) {
+    if (!Number.isFinite(subtotalPaise) || subtotalPaise <= 0) return;
     const now = Date.now();
     if (this.recentOrderSubtotals.size > 500) {
       for (const [key, entry] of this.recentOrderSubtotals.entries()) {
@@ -69,10 +84,12 @@ export class MagicCheckoutService {
         }
       }
     }
-    this.recentOrderSubtotals.set(orderId, {
+    const payload = {
       subtotalPaise: Math.round(subtotalPaise),
       expiresAt: now + 60 * 60 * 1000,
-    });
+    };
+    if (orderId) this.recentOrderSubtotals.set(orderId, payload);
+    if (receipt) this.recentOrderSubtotals.set(receipt, payload);
   }
 
   private sumLineItemsPaise(items: any): number {
@@ -98,28 +115,25 @@ export class MagicCheckoutService {
       `Magic Checkout Shipping calculation requested: body=${JSON.stringify(body)} query=${JSON.stringify(query || {})}`,
     );
     const addresses = Array.isArray(body?.addresses) ? body.addresses : [];
-    const orderId = String(
-      body?.order_id ||
-        body?.razorpay_order_id ||
-        body?.order?.id ||
-        query?.order_id ||
-        query?.razorpay_order_id ||
-        '',
-    ).trim();
+    const orderId = this.extractRazorpayOrderId(body, query);
+    const receiptId = String(body?.order_id || query?.order_id || '').trim();
 
     const { freeShippingThreshold, standardShippingFee } = await this.getShippingRules();
     const thresholdPaise = Math.round(freeShippingThreshold * 100);
 
     let cartSubtotalInPaise = 0;
 
-    if (orderId) {
-      const cached = this.recentOrderSubtotals.get(orderId);
-      if (cached && cached.expiresAt > Date.now() && cached.subtotalPaise > 0) {
-        cartSubtotalInPaise = cached.subtotalPaise;
+    for (const cacheKey of [orderId, receiptId]) {
+      if (cacheKey) {
+        const cached = this.recentOrderSubtotals.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now() && cached.subtotalPaise > 0) {
+          cartSubtotalInPaise = cached.subtotalPaise;
+          break;
+        }
       }
     }
 
-    if (cartSubtotalInPaise <= 0 && orderId) {
+    if (cartSubtotalInPaise <= 0 && orderId.startsWith('order_')) {
       const rzpOrder = await this.fetchRazorpayOrderSafe(orderId);
       if (rzpOrder) {
         const fromNotes = Number(rzpOrder?.notes?.cart_subtotal_paise) || 0;
@@ -150,7 +164,7 @@ export class MagicCheckoutService {
     const isFreeShipping = shippingChargeInPaise === 0;
 
     const evaluatedAddresses = addresses.map((addr: any, index: number) => {
-      const rawPin = String(addr.zipcode || '').trim();
+      const rawPin = String(addr.zipcode || addr.postal_code || '').replace(/\s+/g, '');
       const isValidPin = /^\d{6}$/.test(rawPin);
 
       return {
@@ -271,7 +285,7 @@ export class MagicCheckoutService {
 
       const hasRestrictedCoupons = validCoupons.some((c) => isCouponUserRestricted(c));
       const identity = hasRestrictedCoupons
-        ? await this.resolveCustomerIdentity(body, String(body?.order_id || '').trim())
+        ? await this.resolveCustomerIdentity(body, this.extractRazorpayOrderId(body))
         : { email: '', phone: '' };
 
       const visibleCoupons = validCoupons.filter(
@@ -307,7 +321,7 @@ export class MagicCheckoutService {
   async applyPromotion(body: any) {
     this.logger.log(`Magic Checkout Apply Promotion requested: ${JSON.stringify(body)}`);
     const code = String(body?.code || body?.promotion_code || '').trim().toUpperCase();
-    const orderId = String(body?.order_id || '').trim();
+    const orderId = this.extractRazorpayOrderId(body);
 
     if (!code) {
       return {
@@ -442,7 +456,7 @@ export class MagicCheckoutService {
     const cachedSubtotalPaise =
       Number(payload.notes?.cart_subtotal_paise) ||
       Math.round((Number(payload.amount) || 0) * 100);
-    this.recordOrderSubtotal(createdOrderId, cachedSubtotalPaise);
+    this.recordOrderSubtotal(createdOrderId, receipt, cachedSubtotalPaise);
 
     return orderResult;
   }

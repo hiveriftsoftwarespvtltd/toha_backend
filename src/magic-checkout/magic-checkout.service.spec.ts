@@ -238,6 +238,21 @@ describe('MagicCheckoutService Coupon Apply Contract', () => {
     });
     assert.equal(lineItemsFallback.addresses[0].shipping_methods[0].shipping_fee, 9900);
 
+    // Real Razorpay callback sends receipt in `order_id` and actual Razorpay order ID in `razorpay_order_id`
+    const realRzpFreeRes = await exactService.calculateShipping({
+      order_id: 'rcpt_magic_999',
+      razorpay_order_id: 'order_free_ship',
+      addresses: [{ id: '0', zipcode: '201301', state_code: 'UP' }],
+    });
+    assert.equal(realRzpFreeRes.addresses[0].shipping_methods[0].shipping_fee, 0);
+
+    const realRzpLowRes = await lowService.calculateShipping({
+      order_id: 'rcpt_magic_111',
+      razorpay_order_id: 'order_low_ship',
+      addresses: [{ id: '0', zipcode: '201301', state_code: 'UP' }],
+    });
+    assert.equal(realRzpLowRes.addresses[0].shipping_methods[0].shipping_fee, 9900);
+
     const noSubtotalSafeDefault = await exactService.calculateShipping({
       addresses: [{ id: '0', zipcode: '201301', state: 'UP' }],
     });
