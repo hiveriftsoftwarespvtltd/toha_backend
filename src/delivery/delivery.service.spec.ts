@@ -704,6 +704,21 @@ describe('Delhivery B2C Shipping Integration', () => {
     assert.equal(labelPdf.format, 'pdf');
     assert.ok(Buffer.isBuffer(labelPdf.buffer));
 
+    // A missing pickup ID must never reopen pickup after the parcel has moved.
+    const originalStatus = orderStore[0].deliveryStatus;
+    const beforeInvalidPickup = fetchCalls.length;
+    for (const status of [DeliveryStatus.IN_TRANSIT, DeliveryStatus.DELIVERED, DeliveryStatus.RTO]) {
+      orderStore[0].deliveryStatus = status;
+      await assert.rejects(
+        () => deliveryService.raisePickupRequest({
+          orderId: 'TK10482', pickupDate: '2099-01-15', pickupTime: '14:00:00',
+        }),
+        BadRequestException,
+      );
+    }
+    assert.equal(fetchCalls.length, beforeInvalidPickup);
+    orderStore[0].deliveryStatus = originalStatus;
+
     // Pickup Request
     const pickup = await deliveryService.raisePickupRequest({
       orderId: 'TK10482',

@@ -1476,17 +1476,24 @@ export class DeliveryService {
     }
 
     if (
-      order.pickupRequestStatus &&
-      ['SCHEDULED', 'REQUESTED', 'PICKED_UP'].includes(
-        order.pickupRequestStatus.toUpperCase(),
-      )
+      [order, shipment].some((record) => record?.pickupRequestId ||
+        ['SCHEDULED', 'REQUESTED', 'PICKED_UP'].includes(record?.pickupRequestStatus?.toUpperCase()))
     ) {
       throw new ConflictException(
         `Pickup request already raised for Order #${order.id} (Pickup ID: ${order.pickupRequestId || 'N/A'}, Scheduled: ${order.pickupScheduledDate || 'N/A'}).`,
       );
     }
 
-    const todayStr = new Date().toISOString().split('T')[0];
+    if (
+      ![OrderStatus.CONFIRMED, OrderStatus.PROCESSING].includes(order.orderStatus) ||
+      ![DeliveryStatus.SHIPMENT_CREATED, DeliveryStatus.MANIFESTED].includes(order.deliveryStatus)
+    ) {
+      throw new BadRequestException(
+        `Order #${order.id} is no longer awaiting warehouse pickup.`,
+      );
+    }
+
+    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
     if (dto.pickupDate < todayStr) {
       throw new BadRequestException(
         `Pickup date ${dto.pickupDate} cannot be in the past (today is ${todayStr}).`,
