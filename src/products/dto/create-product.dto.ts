@@ -1,6 +1,6 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsArray, IsBoolean, IsNotEmpty, IsNumber, IsOptional, IsString } from 'class-validator';
-import { Type } from 'class-transformer';
+import { ApiProperty, PartialType } from '@nestjs/swagger';
+import { IsArray, IsBoolean, IsNotEmpty, IsNumber, IsOptional, IsString, Max, Min, ValidateIf } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 
 export class CreateProductDto {
   @ApiProperty({ example: 'TH-101', required: false })
@@ -79,6 +79,18 @@ export class CreateProductDto {
   @IsOptional()
   mrp?: number;
 
+  @ApiProperty({ example: 4.7, required: false, minimum: 0, maximum: 5, description: 'Store rating. Zero hides the rating.' })
+  @ValidateIf((_, value) => value !== undefined)
+  @Transform(({ obj }) => obj.rating)
+  @IsNumber({ maxDecimalPlaces: 1 })
+  @Min(0)
+  @Max(5)
+  rating?: number;
+
+  @IsNumber()
+  @IsOptional()
+  lowStockThreshold?: number;
+
   @ApiProperty({ example: 14, required: false })
   @Type(() => Number)
   @IsNumber()
@@ -134,4 +146,14 @@ export class CreateProductDto {
   @IsBoolean()
   @IsOptional()
   isSale?: boolean;
+}
+
+export class UpdateProductDto extends PartialType(CreateProductDto, { skipNullProperties: false }) {
+  @IsString()
+  @IsOptional()
+  slug?: string;
+
+  @IsBoolean()
+  @IsOptional()
+  isActive?: boolean;
 }

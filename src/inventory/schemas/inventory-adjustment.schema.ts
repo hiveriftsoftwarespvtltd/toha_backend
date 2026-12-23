@@ -32,6 +32,9 @@ export class InventoryAdjustment {
 
   @Prop({ type: MongooseSchema.Types.ObjectId, ref: 'User' })
   admin: MongooseSchema.Types.ObjectId;
+
+  @Prop({ type: String })
+  adminActor?: string;
 }
 
 export const InventoryAdjustmentSchema = SchemaFactory.createForClass(InventoryAdjustment);

@@ -75,10 +75,11 @@ export class Product {
   @Prop({ required: true, type: Number })
   mrp: number;
 
-  @Prop({ default: 5.0, type: Number })
+  @Prop({ default: 0, type: Number, min: 0, max: 5 })
   rating: number;
 
-  @Prop({ default: 0, type: Number })
+  // Keep historical counts out of catalog responses without modifying old records.
+  @Prop({ type: Number, select: false })
   reviewsCount: number;
 
   @Prop({ default: false, index: true })

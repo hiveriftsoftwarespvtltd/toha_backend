@@ -176,6 +176,7 @@ export class InventoryService {
       ...(options?.adminId && /^[a-f\d]{24}$/i.test(options.adminId)
         ? { admin: options.adminId }
         : {}),
+      ...(options?.adminId === 'env-admin' ? { adminActor: options.adminId } : {}),
     }).save();
 
     return { product, log };

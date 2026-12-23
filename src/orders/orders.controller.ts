@@ -78,8 +78,10 @@ export class OrdersController {
 
   // --- ADMIN ORDER APIS ---
 
-  @Get('admin/orders')
-  @Get('orders/all')
+  @Get(['admin/orders', 'orders/all'])
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiBearerAuth()
   @ApiOperation({ summary: 'Admin: Get all store orders with status filter' })
   async getAllAdminOrders(@Query('status') status?: string, @Query('search') search?: string, @Query('page') page?: number, @Query('limit') limit?: number) {
     const result = await this.ordersService.findAllAdminOrders({ status, search, page, limit });

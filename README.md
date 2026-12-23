@@ -25,14 +25,22 @@ Copy `.env.example` to `.env`:
 PORT=5000
 NODE_ENV=development
 MONGODB_URI=mongodb://localhost:27017/tohay-kids
-JWT_SECRET=tohay_kids_super_secret_jwt_key_2026_festive
+JWT_SECRET=
 JWT_EXPIRES_IN=7d
 FRONTEND_URL=http://localhost:5173
 RAZORPAY_KEY_ID=rzp_test_tohay_kids_12345
 RAZORPAY_KEY_SECRET=tohay_kids_razorpay_secret_key_12345
-ADMIN_EMAIL=info@tohaykids.com
-ADMIN_PASSWORD=AdminPassword123!
+# Admin login (server only, both required)
+ADMIN_EMAIL=
+ADMIN_PASSWORD=
 ```
+
+Set a unique admin email and password in the backend environment. Set a strong
+random signing key in `JWT_ACCESS_SECRET` or `JWT_SECRET`. Never put these
+values in the frontend, commit them, or include them in deployment archives.
+Restart the backend after changing credentials. The admin portal requires
+both values and issues an eight-hour session. Changing either credential
+invalidates existing admin sessions. Database accounts cannot grant admin access.
 
 ---
 
@@ -46,7 +54,7 @@ npm install
 
 ### 2. Seed Database with Initial Data
 
-Populates Admin user, Sample Customer, products, categories, coupons, banners, and store settings:
+Populates Sample Customer, products, categories, coupons, banners, and store settings:
 
 ```bash
 npm run seed
@@ -63,11 +71,10 @@ npm run start:dev
 
 ---
 
-## 🔑 Default Development Credentials
+## 🔑 Sample customer credentials
 
 | Role                | Email                     | Password               |
 | :------------------ | :------------------------ | :--------------------- |
-| **Master Admin**    | `info@tohaykids.com`      | `AdminPassword123!`    |
 | **Sample Customer** | `ananya.sharma@gmail.com` | `CustomerPassword123!` |
 
 ---
@@ -84,7 +91,8 @@ npm run start:dev
 - `addresses`: Delivery address manager (`/api/addresses`)
 - `orders`: Order creation, inventory deduction, tracking timeline, invoice calculation (`/api/orders`)
 - `inventory`: Low-stock tracking, manual stock adjustments audit logs (`/api/inventory`)
-- `reviews`: Verified purchase customer reviews & admin moderation (`/api/reviews`)
+- Admins set a product's store rating through the product form. Ratings support one decimal place up to 5. Set 0 to hide the rating.
+- `parent-reviews` manages the separate Loved by Parents homepage section. Customer product reviews are disabled.
 - `coupons`: Promo coupon validator & admin creator (`/api/coupons`)
 - `banners`: Homepage hero carousel & promotional banners (`/api/banners`)
 - `returns`: Customer item return requests (`/api/returns`)

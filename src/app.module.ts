@@ -11,7 +11,7 @@ import { WishlistModule } from './wishlist/wishlist.module';
 import { AddressesModule } from './addresses/addresses.module';
 import { OrdersModule } from './orders/orders.module';
 import { CouponsModule } from './coupons/coupons.module';
-import { ReviewsModule } from './reviews/reviews.module';
+import { ParentReviewsModule } from './parent-reviews/parent-reviews.module';
 import { InventoryModule } from './inventory/inventory.module';
 import { BannersModule } from './banners/banners.module';
 import { ReturnsModule } from './returns/returns.module';
@@ -52,7 +52,7 @@ import { DeliveryModule } from './delivery/delivery.module';
     AddressesModule,
     OrdersModule,
     CouponsModule,
-    ReviewsModule,
+    ParentReviewsModule,
     InventoryModule,
     BannersModule,
     ReturnsModule,

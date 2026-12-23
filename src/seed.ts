@@ -9,7 +9,6 @@ import { Category, CategoryDocument } from './categories/schemas/category.schema
 import { Brand, BrandDocument } from './brands/schemas/brand.schema';
 import { Coupon, CouponDocument } from './coupons/schemas/coupon.schema';
 import { Banner, BannerDocument } from './banners/schemas/banner.schema';
-import { Review, ReviewDocument } from './reviews/schemas/review.schema';
 import { StoreSettings, StoreSettingsDocument } from './settings/schemas/settings.schema';
 import { Role, CouponType } from './common/enums';
 
@@ -1476,23 +1475,6 @@ async function bootstrap() {
   const couponModel = app.get<Model<CouponDocument>>(getModelToken(Coupon.name));
   const bannerModel = app.get<Model<BannerDocument>>(getModelToken(Banner.name));
   const settingsModel = app.get<Model<StoreSettingsDocument>>(getModelToken(StoreSettings.name));
-
-  // 1. Seed Admin User
-  const adminEmail = 'info@tohaykids.com';
-  let admin = await userModel.findOne({ email: adminEmail }).exec();
-  if (!admin) {
-    const passwordHash = await bcrypt.hash('AdminPassword123!', 10);
-    admin = new userModel({
-      name: 'Super Admin',
-      email: adminEmail,
-      passwordHash: passwordHash,
-      role: Role.ADMIN,
-      phone: '+91 98765 43210',
-      isEmailVerified: true,
-    });
-    await admin.save();
-    console.log(`✅ Admin account created: ${adminEmail}`);
-  }
 
   // 2. Seed Sample Customer User
   const customerEmail = 'ananya.sharma@gmail.com';

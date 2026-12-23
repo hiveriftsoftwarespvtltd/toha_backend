@@ -21,12 +21,13 @@ export class UsersController {
     return {
       success: true,
       message: 'Profile retrieved',
-      data: user,
+      data: user.role === Role.CUSTOMER ? await this.usersService.findOne(user._id.toString()) : user,
     };
   }
 
   @Patch('me')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.CUSTOMER)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Update customer profile fields' })
   async updateMyProfile(@CurrentUser() user: UserDocument, @Body() body: any) {
@@ -38,8 +39,10 @@ export class UsersController {
     };
   }
 
-  @Get()
-  @Get('customers')
+  @Get(['', 'customers'])
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiBearerAuth()
   @ApiOperation({ summary: 'Admin: Get all registered customers with LTV metrics' })
   async getAllCustomers(@Query('search') search?: string, @Query('page') page?: number, @Query('limit') limit?: number) {
     const result = await this.usersService.findAllCustomers({ search, page, limit });
@@ -52,6 +55,7 @@ export class UsersController {
   }
 
   @Get(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Admin: Get single customer details' })
   async getCustomerById(@Param('id') id: string) {
@@ -64,6 +68,7 @@ export class UsersController {
   }
 
   @Delete(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Admin: Delete customer account' })
   async deleteUser(@Param('id') id: string) {

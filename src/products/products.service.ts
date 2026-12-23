@@ -206,8 +206,7 @@ export class ProductsService {
       price: price ?? 999,
       mrp: mrp ?? 1499,
       images: createProductDto.images && createProductDto.images.length > 0 ? createProductDto.images : ['https://images.unsplash.com/photo-1596870230751-ebdfce98ec42?auto=format&fit=crop&w=800&q=80'],
-      rating: 4.8,
-      reviewsCount: 1,
+      rating: createProductDto.rating ?? 0,
       isActive: true,
     });
 
@@ -236,7 +235,9 @@ export class ProductsService {
       fieldsToUpdate.stock = this.computeTotalVariantStock(sizeVariants);
     }
 
-    const product = await this.productModel.findOneAndUpdate({ id }, fieldsToUpdate, { new: true }).exec();
+    const product = await this.productModel.findOneAndUpdate(
+      { id }, fieldsToUpdate, { new: true, runValidators: true },
+    ).exec();
     if (!product) {
       throw new NotFoundException(`Product #${id} not found`);
     }

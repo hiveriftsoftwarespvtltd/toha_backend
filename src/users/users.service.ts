@@ -12,7 +12,15 @@ export class UsersService {
   ) {}
 
   async updateProfile(userId: string, updatedFields: Partial<User>) {
-    const user = await this.userModel.findByIdAndUpdate(userId, updatedFields, { new: true }).exec();
+    const allowed = ['name', 'email', 'phone', 'gender', 'avatar', 'kids', 'notifications'];
+    const changes = Object.fromEntries(
+      Object.entries(updatedFields).filter(([key]) => allowed.includes(key)),
+    );
+    const user = await this.userModel.findOneAndUpdate(
+      { _id: userId, role: 'CUSTOMER' },
+      { $set: changes },
+      { new: true, runValidators: true },
+    ).exec();
     if (!user) {
       throw new NotFoundException('User not found');
     }

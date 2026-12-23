@@ -1,3 +1,4 @@
+import { jwtSecret } from '../auth/admin-auth';
 import {
   Injectable,
   Logger,
@@ -795,8 +796,8 @@ export class IndiSellService implements OnModuleInit {
           if (guestId) return { id: guestId };
         }
         try {
-          const secret = this.configService.get<string>('JWT_SECRET') || 'lokeshkumar';
-          const decoded: any = jwt.verify(token, secret);
+          const decoded: any = jwt.verify(token, jwtSecret(this.configService));
+          if (decoded?.role !== 'CUSTOMER') return null;
           const userId = decoded?.userId || decoded?.id || decoded?.sub || decoded?._id;
           if (userId && typeof userId === 'string') {
             return { id: userId.slice(0, 128) };

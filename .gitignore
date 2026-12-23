@@ -28,3 +28,8 @@ yarn-error.log*
 *.njsproj
 *.sln
 *.sw?
+
+# Local environment files and project archives
+.env.*
+!.env.example
+/*.zip

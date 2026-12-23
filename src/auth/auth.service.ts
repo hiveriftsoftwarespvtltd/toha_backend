@@ -8,6 +8,7 @@ import * as crypto from 'crypto';
 import { User, UserDocument } from '../users/schemas/user.schema';
 import { SignupDto } from './dto/signup.dto';
 import { LoginDto } from './dto/login.dto';
+import { authenticateAdmin, AdminProfile } from './admin-auth';
 import { Role } from '../common/enums';
 
 @Injectable()
@@ -51,7 +52,7 @@ export class AuthService {
   async login(loginDto: LoginDto) {
     const email = (loginDto.email || '').trim().toLowerCase();
     const user = await this.userModel.findOne({ email }).exec();
-    if (!user) {
+    if (!user || user.role !== Role.CUSTOMER || !user.isActive) {
       throw new UnauthorizedException('Invalid email or password. Please check your credentials.');
     }
 
@@ -69,54 +70,13 @@ export class AuthService {
     };
   }
 
-  async adminLogin(loginDto: LoginDto) {
-    const email = (loginDto.email || '').trim().toLowerCase();
-    const envAdminEmail = (this.configService.get<string>('ADMIN_EMAIL') || 'info@tohaykids.com').trim().toLowerCase();
-    const envAdminPassword = this.configService.get<string>('ADMIN_PASSWORD') || '123456';
-    const defaultAdminEmail = 'info@tohaykids.com';
-    const defaultAdminPassword = 'AdminPassword123!';
-
-    let user = await this.userModel.findOne({ email }).exec();
-
-    // Auto-create or repair admin user if using configured admin credentials
-    const isEnvAdminAttempt = (email === envAdminEmail && loginDto.password === envAdminPassword);
-    const isDefaultAdminAttempt = (email === defaultAdminEmail && (loginDto.password === defaultAdminPassword || loginDto.password === '123456'));
-
-    if ((isEnvAdminAttempt || isDefaultAdminAttempt) && (!user || user.role !== Role.ADMIN || !user.passwordHash)) {
-      const passwordHash = await bcrypt.hash(loginDto.password, 10);
-      if (!user) {
-        user = new this.userModel({
-          email,
-          passwordHash,
-          name: email === envAdminEmail ? 'Admin' : 'Super Admin',
-          role: Role.ADMIN,
-        });
-      } else {
-        user.role = Role.ADMIN;
-        user.passwordHash = passwordHash;
-      }
-      await user.save();
-    }
-
-    if (!user || user.role !== Role.ADMIN) {
-      throw new UnauthorizedException('Invalid admin credentials.');
-    }
-
-    const isPasswordValid = user.passwordHash
-      ? await bcrypt.compare(loginDto.password, user.passwordHash)
-      : false;
-
-    if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid admin credentials.');
-    }
-
-    const tokens = await this.generateTokens(user);
-
-    return {
-      user: this.sanitizeUser(user),
-      accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken,
-    };
+  async adminLogin({ email, password }: LoginDto) {
+    const { user, sessionId } = authenticateAdmin(this.configService, email, password);
+    const accessToken = this.jwtService.sign(
+      { role: Role.ADMIN, userId: sessionId },
+      { expiresIn: '8h' },
+    );
+    return { user, accessToken };
   }
 
   async generateTokens(user: UserDocument) {
@@ -126,53 +86,10 @@ export class AuthService {
       role: user.role,
     };
 
-    const expiresIn = user.role === Role.ADMIN ? '365d' : '30d';
-    const accessToken = this.jwtService.sign(payload, { expiresIn });
+    const accessToken = this.jwtService.sign(payload, { expiresIn: '30d' });
     const refreshToken = this.jwtService.sign(payload, { expiresIn: '365d' });
 
     return { accessToken, refreshToken };
-  }
-
-  async updateAdminCredentials(
-    userId: string,
-    dto: { name?: string; email?: string; currentPassword?: string; newPassword?: string }
-  ) {
-    let user = await this.userModel.findById(userId).exec();
-    if (!user || user.role !== Role.ADMIN) {
-      user = await this.userModel.findOne({ role: Role.ADMIN }).exec();
-    }
-    if (!user) {
-      throw new UnauthorizedException('Admin user not found.');
-    }
-
-    if (dto.name) {
-      user.name = dto.name.trim();
-    }
-
-    if (dto.email && dto.email.trim()) {
-      const newEmail = dto.email.trim().toLowerCase();
-      if (newEmail !== user.email) {
-        const existing = await this.userModel.findOne({ email: newEmail }).exec();
-        if (existing && existing._id.toString() !== user._id.toString()) {
-          throw new BadRequestException('Another user with this email already exists.');
-        }
-        user.email = newEmail;
-      }
-    }
-
-    if (dto.newPassword && dto.newPassword.trim()) {
-      if (dto.currentPassword && user.passwordHash) {
-        const isValid = await bcrypt.compare(dto.currentPassword, user.passwordHash);
-        if (!isValid) {
-          throw new BadRequestException('Current password is incorrect.');
-        }
-      }
-      const salt = await bcrypt.genSalt(10);
-      user.passwordHash = await bcrypt.hash(dto.newPassword.trim(), salt);
-    }
-
-    const updatedUser = await user.save();
-    return this.sanitizeUser(updatedUser);
   }
 
   private normalizeIndianPhone10(rawPhone?: string): string {
@@ -292,7 +209,8 @@ export class AuthService {
     };
   }
 
-  sanitizeUser(user: UserDocument) {
+  sanitizeUser(user: UserDocument | AdminProfile) {
+    if (!('toObject' in user)) return user;
     const obj = user.toObject();
     delete obj.passwordHash;
     return obj;
